@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#f5f7f8" />
+    <title>登录 · 店务通</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="auth-view">
+      <section class="auth-panel" aria-labelledby="login-title">
+        <p class="eyebrow">多平台商家管理</p>
+        <h1 id="login-title">店务通</h1>
+        <form id="login-form">
+          <label>用户名<input id="login-username" autocomplete="username" required /></label>
+          <label>密码<input id="login-password" type="password" autocomplete="current-password" required /></label>
+          <button class="dark-button" type="submit">登录</button>
+        </form>
+        <p class="notice" id="login-notice" role="alert"></p>
+      </section>
+    </main>
+    <script src="/login.js"></script>
+  </body>
+</html>

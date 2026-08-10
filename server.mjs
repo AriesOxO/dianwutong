@@ -1,0 +1,1862 @@
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createServer, request as httpRequest } from 'node:http';
+import { existsSync } from 'node:fs';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import Database from 'better-sqlite3';
+import { chromium } from 'playwright';
+
+const port = Number(process.env.PORT || 3000);
+const databaseFile = process.env.DATABASE_FILE || './data/flash-sale.sqlite';
+const loginUrl = 'https://melody.shop.ele.me/login';
+const taobaoDashboardUrl = (shopId) => `https://melody.shop.ele.me/app/shop/${shopId}/dashboard#app.shop.dashboard`;
+const billUrl = 'https://napos-bill-pc.faas.ele.me/napos-bill-pc/v2/bill-checking?shopType=SINGLE';
+const queryUrl = 'https://agw.alsc.taobao.com/gw/h5api/ele-shop-bill-query.ShopSummaryQueryFacade.queryShopSettleSummaryInfoListByPage?source=ELE&h=napos-bill-pc.faas.ele.me';
+const meituanLoginUrl = 'https://e.waimai.meituan.com/new_fe/login_gw#/login';
+const meituanHomeUrl = 'https://e.waimai.meituan.com/';
+// 新版 Flutter 财务壳在部分账号上会白屏；桌面端旧财务统计页仍稳定生成每日收入趋势请求。
+const meituanFinanceRoute = 'https://e.waimai.meituan.com/?time=__TIME__#https://waimaieapp.meituan.com/finance/page/pc/month-daily-bill';
+// “对账首页 -> 账单信息 -> 待结算”加载新版财务壳，并请求 settleBillList。
+const meituanReconciliationRoute = 'https://e.waimai.meituan.com/?time=__TIME__#https://waimaieapp.meituan.com/gw/static_resource/finance';
+const meituanSettleListPath = '/finance/waimai/poiSettleBill/api/v2/settleBillList';
+const meituanFinanceOrigin = 'https://waimaieapp.meituan.com';
+const meituanDebugPortBase = Number(process.env.MEITUAN_DEBUG_PORT_BASE || 9400);
+const meituanDesktopUserAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36 Edg/151.0.0.0';
+const jdLoginUrl = 'https://store.jddj.com/base/login';
+const jdHomeUrl = 'https://store.jddj.com/';
+const jdStatementUrl = 'https://store.jddj.com/financial/statement';
+const jdMonthUrl = 'https://store.jddj.com/v3/financial/month/index';
+const jdDailyQueryUrl = 'https://kunce-store.jddj.com/api/wm/view/data/realOverview';
+const jdMonthApi = 'dsm.o2o.settlement.store.stats.getBillOrderMonthStatsDetail';
+const macEdge = '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge';
+const platformTypes = { taobao_flash: { name: '淘宝闪购' }, meituan_waimai: { name: '美团外卖' }, jd_dada: { name: '京东秒送' } };
+const remoteBrowserWidth = Number(process.env.REMOTE_BROWSER_WIDTH || 1280);
+const remoteBrowserHeight = Number(process.env.REMOTE_BROWSER_HEIGHT || (process.env.REMOTE_DESKTOP === 'true' ? 1400 : 900));
+
+const dataDirectory = new URL('./data/', import.meta.url);
+const settingsKeyFile = new URL('./data/.settings-key', import.meta.url);
+await mkdir(dataDirectory, { recursive: true });
+async function loadSettingsKey() {
+  if (process.env.APP_ENCRYPTION_KEY) return createHash('sha256').update(process.env.APP_ENCRYPTION_KEY).digest();
+  try { return await readFile(settingsKeyFile); }
+  catch {
+    const key = randomBytes(32);
+    await writeFile(settingsKeyFile, key, { mode: 0o600 });
+    return key;
+  }
+}
+const settingsKey = await loadSettingsKey();
+const db = new Database(databaseFile);
+db.pragma('foreign_keys = ON');
+db.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS user_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS shops (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS platforms (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    shop_id INTEGER NOT NULL REFERENCES shops(id) ON DELETE CASCADE,
+    type TEXT NOT NULL,
+    name TEXT NOT NULL,
+    merchant_shop_id TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(shop_id, type, merchant_shop_id)
+  );
+  CREATE TABLE IF NOT EXISTS performances (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform_id INTEGER NOT NULL REFERENCES platforms(id) ON DELETE CASCADE,
+    business_date TEXT NOT NULL,
+    settle_amount TEXT NOT NULL,
+    order_trans_amount TEXT NOT NULL,
+    other_trans_amount TEXT NOT NULL,
+    record_count INTEGER NOT NULL,
+    expected_income TEXT,
+    actual_income TEXT,
+    pending_income TEXT,
+    average_order_value TEXT,
+    order_count_available INTEGER NOT NULL DEFAULT 1,
+    payload_json TEXT NOT NULL,
+    queried_at TEXT NOT NULL,
+    UNIQUE(platform_id, business_date)
+  );
+  CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS auth_sessions (
+    platform_id INTEGER PRIMARY KEY REFERENCES platforms(id) ON DELETE CASCADE,
+    storage_state TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS user_settings (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    dingtalk_token TEXT,
+    dingtalk_secret TEXT,
+    sync_enabled INTEGER NOT NULL DEFAULT 1,
+    push_enabled INTEGER NOT NULL DEFAULT 1,
+    sync_time TEXT NOT NULL DEFAULT '12:00',
+    push_time TEXT NOT NULL DEFAULT '22:30',
+    push_times TEXT NOT NULL DEFAULT '14:00,22:30',
+    timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS sync_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    job_type TEXT NOT NULL,
+    business_date TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    success_count INTEGER NOT NULL DEFAULT 0,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT,
+    started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    finished_at TEXT,
+    UNIQUE(user_id, job_type, business_date)
+  );
+`);
+
+if (!db.prepare("SELECT 1 FROM pragma_table_info('shops') WHERE name = 'user_id'").get()) {
+  db.exec('ALTER TABLE shops ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE');
+}
+for (const [name, definition] of Object.entries({
+  expected_income: 'TEXT', actual_income: 'TEXT', pending_income: 'TEXT', average_order_value: 'TEXT', order_count_available: 'INTEGER NOT NULL DEFAULT 1',
+})) {
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('performances') WHERE name = ?").get(name)) db.exec(`ALTER TABLE performances ADD COLUMN ${name} ${definition}`);
+}
+if (!db.prepare("SELECT 1 FROM pragma_table_info('user_settings') WHERE name = 'push_times'").get()) {
+  db.exec("ALTER TABLE user_settings ADD COLUMN push_times TEXT NOT NULL DEFAULT '14:00,22:30'");
+}
+db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS platforms_type_merchant_shop_unique
+  ON platforms(type, merchant_shop_id) WHERE merchant_shop_id NOT LIKE 'pending-%'`);
+
+// 服务重启或浏览器异常退出后，释放遗留的执行中任务，避免任务永久卡住。
+const recoveredJobs = db.prepare(`UPDATE sync_jobs
+  SET status = 'failed', error_message = COALESCE(error_message, '服务重启前任务未完成'), finished_at = CURRENT_TIMESTAMP
+  WHERE status = 'running' AND started_at < datetime('now', '-15 minutes')`).run();
+if (recoveredJobs.changes) console.warn(`已回收 ${recoveredJobs.changes} 个超时自动任务`);
+
+function passwordHash(password) {
+  const salt = randomBytes(16);
+  return `scrypt$${salt.toString('base64url')}$${scryptSync(password, salt, 64).toString('base64url')}`;
+}
+
+function passwordMatches(password, stored) {
+  const [, saltText, hashText] = String(stored || '').split('$');
+  if (!saltText || !hashText) return false;
+  try {
+    const actual = scryptSync(password, Buffer.from(saltText, 'base64url'), 64);
+    const expected = Buffer.from(hashText, 'base64url');
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  } catch { return false; }
+}
+
+function ensureInitialUser() {
+  const count = db.prepare('SELECT COUNT(*) AS count FROM users').get().count;
+  if (!count) {
+    const username = process.env.ADMIN_USERNAME?.trim();
+    const password = process.env.ADMIN_PASSWORD;
+    if (!username || !password) {
+      if (db.prepare('SELECT COUNT(*) AS count FROM shops').get().count > 0) {
+        throw new Error('数据库尚未初始化用户，请设置 ADMIN_USERNAME 和 ADMIN_PASSWORD 后重启服务');
+      }
+      return;
+    }
+    if (password.length < 8) throw new Error('ADMIN_PASSWORD 至少需要 8 个字符');
+    db.prepare('INSERT INTO users (username, password_hash) VALUES (?, ?)').run(username, passwordHash(password));
+  }
+  const user = db.prepare('SELECT id FROM users ORDER BY id LIMIT 1').get();
+  db.prepare('UPDATE shops SET user_id = ? WHERE user_id IS NULL').run(user.id);
+  const legacy = db.prepare('SELECT key, value FROM settings WHERE key IN (?, ?)').all('dingtalk_token', 'dingtalk_secret');
+  if (legacy.length) {
+    const token = legacy.find((item) => item.key === 'dingtalk_token');
+    const secret = legacy.find((item) => item.key === 'dingtalk_secret');
+    db.prepare(`INSERT INTO user_settings (user_id, dingtalk_token, dingtalk_secret)
+      VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET
+      dingtalk_token = COALESCE(user_settings.dingtalk_token, excluded.dingtalk_token),
+      dingtalk_secret = COALESCE(user_settings.dingtalk_secret, excluded.dingtalk_secret)`).run(user.id, token?.value || null, secret?.value || null);
+  }
+  db.prepare('INSERT INTO user_settings (user_id) VALUES (?) ON CONFLICT(user_id) DO NOTHING').run(user.id);
+}
+ensureInitialUser();
+
+let browser;
+const sessions = new Map();
+const platformLocks = new Map();
+const execFileAsync = promisify(execFile);
+
+const sessionCookieName = 'shop_session';
+const sessionTtlMs = 7 * 24 * 60 * 60 * 1000;
+
+function sessionHash(token) { return createHash('sha256').update(token).digest('hex'); }
+function requestCookieValue(request, name) {
+  const header = request.headers.cookie || '';
+  return header.split(';').map((part) => part.trim()).find((part) => part.startsWith(`${name}=`))?.slice(name.length + 1);
+}
+function currentUser(request) {
+  const token = requestCookieValue(request, sessionCookieName);
+  if (!token) return undefined;
+  const session = db.prepare(`SELECT users.* FROM user_sessions JOIN users ON users.id = user_sessions.user_id
+    WHERE user_sessions.token_hash = ? AND user_sessions.expires_at > CURRENT_TIMESTAMP AND users.enabled = 1`).get(sessionHash(token));
+  return session;
+}
+function issueSession(userId) {
+  const token = randomBytes(32).toString('base64url');
+  db.prepare('INSERT INTO user_sessions (user_id, token_hash, expires_at) VALUES (?, ?, ?)')
+    .run(userId, sessionHash(token), new Date(Date.now() + sessionTtlMs).toISOString());
+  return token;
+}
+function expireSession(request) {
+  const token = requestCookieValue(request, sessionCookieName);
+  if (token) db.prepare('DELETE FROM user_sessions WHERE token_hash = ?').run(sessionHash(token));
+}
+function requireUser(request) {
+  const user = currentUser(request);
+  if (!user) { const error = new Error('请先登录'); error.status = 401; throw error; }
+  return user;
+}
+function setSessionCookie(response, token, maxAge = sessionTtlMs / 1000) {
+  response.setHeader('set-cookie', `${sessionCookieName}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`);
+}
+
+function userSettings(userId) {
+  db.prepare('INSERT INTO user_settings (user_id) VALUES (?) ON CONFLICT(user_id) DO NOTHING').run(userId);
+  return db.prepare('SELECT * FROM user_settings WHERE user_id = ?').get(userId);
+}
+function publicUserSettings(userId) {
+  const settings = userSettings(userId);
+  const pushTimes = String(settings.push_times || settings.push_time || '14:00,22:30').split(',').map((time) => time.trim()).filter(Boolean);
+  return { syncEnabled: Boolean(settings.sync_enabled), pushEnabled: Boolean(settings.push_enabled), syncTime: settings.sync_time, pushTimes, pushTime: pushTimes[0], timezone: settings.timezone };
+}
+
+function browserOptions() {
+  const executablePath = process.env.BROWSER_EXECUTABLE || (existsSync(macEdge) ? macEdge : undefined);
+  return {
+    headless: process.env.HEADLESS === 'true',
+    args: process.env.REMOTE_DESKTOP === 'true' ? [`--window-size=${remoteBrowserWidth},${remoteBrowserHeight}`] : ['--window-position=-32000,-32000', '--window-size=1280,900'],
+    ...(executablePath ? { executablePath } : {}),
+  };
+}
+
+async function ensureBrowser() {
+  if (browser?.isConnected()) return browser;
+  browser = await chromium.launch(browserOptions());
+  browser.on('disconnected', () => {
+    browser = undefined;
+    sessions.clear();
+  });
+  return browser;
+}
+
+function createSession(context, page, extra = {}) {
+  const session = { context, page, authorization: undefined, capturedKsid: undefined, detectedShopId: undefined };
+  page.on('request', async (request) => {
+    const headers = await request.headers();
+    if (headers.ksid) session.capturedKsid = headers.ksid;
+    const contextShopId = headers['x-agw-biz-context']?.match(/currentShopId=(\d+)/)?.[1];
+    const shopId = headers['current-shop-id'] || contextShopId;
+    if (/^\d{6,}$/.test(String(shopId || ''))) session.detectedShopId = String(shopId);
+    if (request.url().includes('/finance/v4/h5/api/')) {
+      const query = new URL(request.url()).searchParams;
+      session.meituanQueryParams = {
+        yodaReady: query.get('yodaReady') || 'h5',
+        csecplatform: query.get('csecplatform') || '4',
+        csecversion: query.get('csecversion') || '4.3.0',
+      };
+    }
+    if (request.url().includes('/finance/v4/h5/api/statistics/incomeList')) {
+      const query = new URL(request.url()).searchParams;
+      session.meituanIncomeRequest = { url: request.url(), startDate: query.get('startDate'), endDate: query.get('endDate') };
+    }
+    if (new URL(request.url()).pathname === meituanSettleListPath) {
+      const allowedHeaders = ['accept', 'accept-language', 'referer', 'user-agent', 'x-requested-with'];
+      session.meituanSettleListRequest = {
+        url: request.url(),
+        headers: Object.fromEntries(allowedHeaders.filter((name) => headers[name]).map((name) => [name, headers[name]])),
+      };
+    }
+    if (/(^|\.)jddj\.com\b/.test(new URL(request.url()).hostname)) {
+      const refererShopId = headers.referer && new URL(headers.referer).searchParams.get('shopId');
+      let body = {};
+      try { body = JSON.parse(request.postData() || '{}'); } catch { /* 非 JSON 请求无需处理。 */ }
+      const bodyShopId = body.searchParam?.shop_id_list?.[0] || body.stationNo;
+      const shopId = headers.sno || refererShopId || bodyShopId;
+      if (/^\d{6,}$/.test(String(shopId || ''))) session.detectedShopId = String(shopId);
+    }
+    if (new URL(request.url()).searchParams.get('api') === jdMonthApi) {
+      const allowedHeaders = ['dsm-eid', 'dsm-platform', 'h5st', 'sno', 'x-referer-page', 'x-rp-client'];
+      let body = {};
+      const rawBody = request.postData() || '';
+      try { body = JSON.parse(rawBody || '{}'); } catch { /* 非 JSON 请求无需处理。 */ }
+      session.jdMonthRequest = {
+        headers: Object.fromEntries(allowedHeaders.filter((name) => headers[name]).map((name) => [name, headers[name]])),
+        body, month: body.month || rawBody.match(/"month"\s*:\s*"(\d{4}-\d{2})"/)?.[1],
+      };
+    }
+    const jdApi = new URL(request.url()).searchParams.get('api');
+    if (new URL(request.url()).pathname === '/api/wm/view/data/realOverview') {
+      let body = {};
+      try { body = JSON.parse(request.postData() || '{}'); } catch { /* 非 JSON 请求无需处理。 */ }
+      session.jdRealOverviewRequest = { body, url: request.url() };
+    }
+    if (jdApi === 'dsm.newStore.settle.query.todayOrderSummary') session.jdTodaySummaryRequest = request.postData();
+    if (jdApi === 'dsm.newStore.settle.bill.listSettleOrderByPage') session.jdSettledListRequest = request.postData();
+  });
+  page.on('response', async (response) => {
+    const responseUrl = new URL(response.url());
+    if (responseUrl.pathname === '/api/naposOverview/queryOverviewRealTimeData') {
+      try {
+        session.taobaoDashboardResponse = { status: response.status(), payload: await response.json(), url: response.url() };
+      } catch { /* 首页经营概况响应不可读取时，由查询流程给出明确错误。 */ }
+      return;
+    }
+    if (responseUrl.pathname.includes('/finance/v4/h5/api/statistics/incomeList')) {
+      try {
+        session.meituanIncomeResponse = {
+          status: response.status(), payload: await response.json(),
+          startDate: responseUrl.searchParams.get('startDate'), endDate: responseUrl.searchParams.get('endDate'),
+        };
+      } catch { /* 响应不是 JSON 或不可读取。 */ }
+      return;
+    }
+    if (responseUrl.pathname === '/v2/index/r/businessOverview') {
+      try { session.meituanBusinessResponse = { status: response.status(), payload: await response.json() }; } catch { /* 响应不可读取时由查询流程报错。 */ }
+      return;
+    }
+    if (responseUrl.pathname === meituanSettleListPath) {
+      try { session.meituanSettleListResponse = { status: response.status(), payload: await response.json() }; } catch { /* 响应不可读取时由查询流程报错。 */ }
+      return;
+    }
+    const jdApi = responseUrl.searchParams.get('api');
+    if (jdApi === jdMonthApi) {
+      try { session.jdMonthResponse = await response.json(); } catch { /* 响应不是 JSON 或不可读取。 */ }
+      return;
+    }
+    if (jdApi === 'dsm.newStore.settle.query.todayOrderSummary') {
+      try { session.jdTodaySummaryResponse = { status: response.status(), payload: await response.json() }; } catch { /* 响应不可读取时由查询流程报错。 */ }
+      return;
+    }
+    if (jdApi === 'dsm.newStore.settle.bill.listSettleOrderByPage') {
+      try { session.jdSettledListResponse = { status: response.status(), payload: await response.json() }; } catch { /* 响应不可读取时由查询流程报错。 */ }
+    }
+    if (responseUrl.pathname === '/api/wm/view/data/realOverview') {
+      try { session.jdRealOverviewResponse = { status: response.status(), payload: await response.json() }; } catch { /* 响应不可读取时由查询流程报错。 */ }
+    }
+  });
+  return Object.assign(session, extra);
+}
+
+function savedStorageState(platformId) {
+  const value = db.prepare('SELECT storage_state FROM auth_sessions WHERE platform_id = ?').get(platformId)?.storage_state;
+  if (!value) return undefined;
+  try { return JSON.parse(decrypt(value)); }
+  catch {
+    db.prepare('DELETE FROM auth_sessions WHERE platform_id = ?').run(platformId);
+    return undefined;
+  }
+}
+
+function hasSavedStorageState(platformId) {
+  return Boolean(db.prepare('SELECT 1 FROM auth_sessions WHERE platform_id = ?').get(platformId));
+}
+
+async function saveStorageState(platformId, context) {
+  const state = await context.storageState();
+  db.prepare(`INSERT INTO auth_sessions (platform_id, storage_state, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(platform_id) DO UPDATE SET storage_state = excluded.storage_state, updated_at = CURRENT_TIMESTAMP`).run(platformId, encrypt(JSON.stringify(state)));
+}
+
+async function connectMeituanBrowser(platformId) {
+  const debugPort = meituanDebugPortBase + platformId;
+  const profile = `/tmp/merchant-performance-meituan-${platformId}-${process.pid}`;
+  try {
+    const existing = await fetch(`http://127.0.0.1:${debugPort}/json/version`);
+    if (existing.ok) return chromium.connectOverCDP(`http://127.0.0.1:${debugPort}`);
+  } catch {
+    // 尚未启动独立浏览器。
+  }
+  const executablePath = process.env.BROWSER_EXECUTABLE || (existsSync(macEdge) ? macEdge : chromium.executablePath());
+  // 独立 Chromium 不带 Playwright 自动化标识，适合美团的真实交互登录。
+  const child = spawn(executablePath, [
+    `--remote-debugging-port=${debugPort}`, `--user-data-dir=${profile}`,
+    '--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check',
+    '--lang=zh-CN', '--no-sandbox', '--enable-webgl', '--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-gpu-sandbox',
+    ...(process.env.REMOTE_DESKTOP === 'true' ? [] : ['--window-position=-32000,-32000']), `--window-size=${remoteBrowserWidth},${remoteBrowserHeight}`, meituanLoginUrl,
+  ], { detached: true, stdio: 'ignore' });
+  child.unref();
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    try {
+      const response = await fetch(`http://127.0.0.1:${debugPort}/json/version`);
+      if (response.ok) {
+        const connected = await chromium.connectOverCDP(`http://127.0.0.1:${debugPort}`);
+        if (connected.contexts().length) return connected;
+        await connected.close();
+      }
+    } catch {
+      // Edge 正在启动。
+    }
+  }
+  throw new Error('美团 Edge 浏览器启动失败');
+}
+
+async function applyMeituanDesktopIdentity(context, page) {
+  try {
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('Emulation.setUserAgentOverride', { userAgent: meituanDesktopUserAgent, platform: 'macOS' });
+    return cdp;
+  } catch {
+    // 浏览器不支持 DevTools 覆盖时保留默认标识，后续由正常接口错误提示。
+    return undefined;
+  }
+}
+
+async function sessionFor(platformId) {
+  const current = sessions.get(platformId);
+  if (current?.page && !current.page.isClosed()) return current;
+  const platform = db.prepare('SELECT type FROM platforms WHERE id = ?').get(platformId);
+  if (!platform) throw new Error('平台不存在');
+  if (platform.type === 'meituan_waimai') {
+    const externalBrowser = await connectMeituanBrowser(platformId);
+    const context = externalBrowser.contexts()[0] || await externalBrowser.newContext({ locale: 'zh-CN' });
+    const state = savedStorageState(platformId);
+    if (state?.cookies?.length) await context.addCookies(state.cookies);
+    const page = context.pages().find((candidate) => !candidate.url().startsWith('about:blank')) || await context.newPage();
+    const identityCdp = await applyMeituanDesktopIdentity(context, page);
+    const session = createSession(context, page, { browser: externalBrowser, external: true, identityCdp });
+    externalBrowser.on('disconnected', () => sessions.delete(platformId));
+    sessions.set(platformId, session);
+    return session;
+  }
+  const state = savedStorageState(platformId);
+  const context = await (await ensureBrowser()).newContext({ locale: 'zh-CN', viewport: { width: remoteBrowserWidth, height: remoteBrowserHeight }, ...(state ? { storageState: state } : {}) });
+  const page = await context.newPage();
+  const session = createSession(context, page);
+  sessions.set(platformId, session);
+  return session;
+}
+
+async function hideBrowserWindow(page) {
+  try {
+    const cdp = await page.context().newCDPSession(page);
+    const { windowId } = await cdp.send('Browser.getWindowForTarget');
+    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { left: -32000, top: -32000, width: 1280, height: 900, windowState: 'normal' } });
+    await cdp.detach();
+  } catch {
+    // 无窗口的浏览器（例如 HEADLESS=true）无需处理。
+  }
+}
+
+function platformById(id, userId) {
+  const platform = db.prepare(`
+    SELECT platforms.*, shops.name AS shop_name, shops.user_id
+    FROM platforms JOIN shops ON shops.id = platforms.shop_id WHERE platforms.id = ?
+  `).get(id);
+  if (!platform) throw new Error('平台不存在');
+  if (userId !== undefined && platform.user_id !== userId) { const error = new Error('平台不存在'); error.status = 404; throw error; }
+  if (!platform.enabled) throw new Error('该平台已停用');
+  if (!platformTypes[platform.type]) throw new Error('暂不支持该平台');
+  return platform;
+}
+
+function withPlatformLock(platformId, task) {
+  const previous = platformLocks.get(platformId) || Promise.resolve();
+  const current = previous.catch(() => {}).then(task);
+  const tail = current.catch(() => {});
+  platformLocks.set(platformId, tail);
+  return current.finally(() => {
+    if (platformLocks.get(platformId) === tail) platformLocks.delete(platformId);
+  });
+}
+
+async function openLogin(platformId) {
+  return withPlatformLock(platformId, async () => {
+    const platform = platformById(platformId);
+    const session = await sessionFor(platformId);
+    const target = platform.type === 'meituan_waimai' ? meituanLoginUrl : platform.type === 'jd_dada' ? jdHomeUrl : loginUrl;
+    // noVNC 共享同一个 X 桌面，切换平台时必须将目标页面置前，避免显示上一个平台的窗口。
+    await session.page.bringToFront();
+    await session.page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    await session.page.bringToFront();
+    if (process.env.REMOTE_DESKTOP !== 'true') await hideBrowserWindow(session.page);
+  });
+}
+
+async function remoteLoginState(platformId) {
+  const platform = platformById(platformId);
+  const session = sessions.get(platformId);
+  if (!session?.page || session.page.isClosed()) throw new Error('登录窗口尚未打开');
+  const metrics = await session.page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight, devicePixelRatio: window.devicePixelRatio }));
+  const image = process.env.REMOTE_DESKTOP === 'true' ? undefined : await session.page.screenshot({ type: 'png' });
+  const cookies = await session.context.cookies();
+  const loggedIn = platform.type === 'meituan_waimai'
+    ? !session.page.url().includes('/login') && Boolean(cookieValue(cookies, 'wmPoiId') && cookieValue(cookies, 'acctId') && cookieValue(cookies, 'token'))
+    : platform.type === 'jd_dada'
+      ? !session.page.url().includes('/login') && Boolean(cookies.some(({ name, domain }) => /(^|\.)jddj\.com$|(^|\.)jd\.com$/.test(domain) && ['thor', 'sdtoken', 'pin'].includes(name)))
+      : !session.page.url().includes('/login') && cookies.some(({ domain }) => /(^|\.)ele\.me$|(^|\.)taobao\.com$/.test(domain));
+  return {
+    ...(image ? { image: `data:image/png;base64,${image.toString('base64')}` } : {}),
+    url: session.page.url(), title: await session.page.title().catch(() => ''), metrics,
+    loggedIn,
+  };
+}
+
+async function remoteLoginAction(platformId, action) {
+  return withPlatformLock(platformId, async () => {
+    platformById(platformId);
+    const session = sessions.get(platformId);
+    if (!session?.page || session.page.isClosed()) throw new Error('登录窗口尚未打开');
+    const page = session.page;
+    if (!action || typeof action.type !== 'string') throw new Error('无效的登录操作');
+    if (action.type === 'click') {
+      const x = Number(action.x); const y = Number(action.y);
+      if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0) throw new Error('点击坐标无效');
+      await page.mouse.click(x, y);
+    } else if (action.type === 'type') {
+      if (typeof action.text !== 'string' || action.text.length > 200) throw new Error('输入内容无效');
+      await page.keyboard.insertText(action.text);
+    } else if (action.type === 'key') {
+      const allowed = new Set(['Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown']);
+      if (!allowed.has(action.key)) throw new Error('按键不受支持');
+      await page.keyboard.press(action.key);
+    } else if (action.type === 'scroll') {
+      const delta = Number(action.deltaY);
+      if (!Number.isFinite(delta) || Math.abs(delta) > 2000) throw new Error('滚动参数无效');
+      await page.mouse.wheel(0, delta);
+    } else {
+      throw new Error('不支持的登录操作');
+    }
+    await page.waitForTimeout(250);
+    return remoteLoginState(platformId);
+  });
+}
+
+async function localKsid(page) {
+  return page.evaluate(() => {
+    for (const store of [window.localStorage, window.sessionStorage]) {
+      for (let index = 0; index < store.length; index += 1) {
+        const key = store.key(index);
+        if (key?.toLowerCase().includes('ksid')) return store.getItem(key);
+      }
+    }
+    return undefined;
+  });
+}
+
+async function localShopId(page) {
+  return page.evaluate(() => {
+    const exactKeys = new Set(['shopId', 'shopID', 'currentShopId', 'currentShopID', 'current-shop-id']);
+    for (const store of [window.localStorage, window.sessionStorage]) {
+      for (let index = 0; index < store.length; index += 1) {
+        const key = store.key(index);
+        if (!exactKeys.has(key)) continue;
+        const value = store.getItem(key)?.match(/\d{6,}/)?.[0];
+        if (value) return value;
+      }
+    }
+    return undefined;
+  });
+}
+
+async function localJdShopId(page) {
+  return page.evaluate(() => {
+    for (const store of [window.localStorage, window.sessionStorage]) {
+      for (let index = 0; index < store.length; index += 1) {
+        const key = store.key(index);
+        if (!/(shop|station|store)/i.test(key || '')) continue;
+        const value = store.getItem(key)?.match(/\b\d{6,}\b/)?.[0];
+        if (value) return value;
+      }
+    }
+    return undefined;
+  });
+}
+
+async function visibleJdShopId(page) {
+  const text = await page.locator('body').innerText({ timeout: 8_000 }).catch(() => '');
+  // 新版首页在店铺名称后直接展示店铺编号，优先使用这个当前可见值而非可能遗留的本地缓存。
+  return (text.match(/\b\d{7,10}\b/g) || [])[0];
+}
+
+function cookieValue(cookies, name) {
+  return cookies.find((cookie) => cookie.name === name && /(^|\.)meituan\.com$/.test(cookie.domain))?.value;
+}
+
+async function captureMeituanAuthorization(platformId) {
+  const session = await sessionFor(platformId);
+  await session.page.goto(meituanHomeUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+  await session.page.waitForTimeout(2_000);
+  if (session.page.url().includes('/login')) throw new Error('尚未登录成功，请在美团商家版窗口完成登录');
+  const cookies = await session.context.cookies();
+  const meituanCookies = cookies.filter(({ domain }) => /(^|\.)meituan\.com$/.test(domain));
+  const shopId = cookieValue(meituanCookies, 'wmPoiId');
+  const acctId = cookieValue(meituanCookies, 'acctId');
+  const token = cookieValue(meituanCookies, 'token');
+  const bsid = cookieValue(meituanCookies, 'bsid');
+  if (!shopId || !acctId || !token) throw new Error('美团登录成功但未获取到 wmPoiId/acctId/token');
+  if (!/^\d+$/.test(shopId)) throw new Error('美团门店 ID 格式异常');
+  session.detectedShopId = shopId;
+  db.prepare('UPDATE platforms SET merchant_shop_id = ? WHERE id = ?').run(shopId, platformId);
+  session.authorization = {
+    provider: 'meituan_waimai', cookieCount: meituanCookies.length, capturedAt: new Date().toISOString(),
+    shopId, acctId, token, bsid,
+  };
+  session.loginStatus = 'ok';
+  await saveStorageState(platformId, session.context);
+  return session.authorization;
+}
+
+async function captureJdAuthorization(platformId) {
+  const session = await sessionFor(platformId);
+  await session.page.goto(jdHomeUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+  await session.page.waitForTimeout(2_000);
+  if (session.page.url().includes('/login')) throw new Error('尚未登录成功，请在京东秒送商家版窗口完成登录');
+  const cookies = (await session.context.cookies()).filter(({ domain }) => /(^|\.)jddj\.com$|(^|\.)jd\.com$/.test(domain));
+  if (cookies.length === 0) throw new Error('未获取到京东秒送会话 Cookie，请确认商家版登录成功');
+  session.detectedShopId = await visibleJdShopId(session.page) || await localJdShopId(session.page) || session.detectedShopId;
+  if (!session.detectedShopId) throw new Error('登录成功但未自动识别京东门店 ID，请在商家版打开经营概览或月度财务页后再读取授权');
+  db.prepare('UPDATE platforms SET merchant_shop_id = ? WHERE id = ?').run(session.detectedShopId, platformId);
+  session.authorization = {
+    provider: 'jd_dada', cookieCount: cookies.length, capturedAt: new Date().toISOString(), shopId: session.detectedShopId,
+  };
+  session.loginStatus = 'ok';
+  await saveStorageState(platformId, session.context);
+  return session.authorization;
+}
+
+async function captureAuthorization(platformId) {
+  const platform = platformById(platformId);
+  if (platform.type === 'meituan_waimai') return captureMeituanAuthorization(platformId);
+  if (platform.type === 'jd_dada') return captureJdAuthorization(platformId);
+  const session = await sessionFor(platformId);
+  await session.page.goto(billUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+  await session.page.waitForTimeout(1_500);
+  if (session.page.url().includes('/login')) throw new Error('尚未登录成功，请在浏览器窗口完成扫码或验证码登录');
+  const cookies = (await session.context.cookies()).filter(({ domain }) => /(^|\.)ele\.me$|(^|\.)taobao\.com$/.test(domain));
+  if (cookies.length === 0) throw new Error('未获取到闪购会话 Cookie，请确认商家版登录成功');
+  const ksid = session.capturedKsid || await localKsid(session.page);
+  session.detectedShopId = session.detectedShopId || await localShopId(session.page);
+  if (!session.detectedShopId) throw new Error('登录成功但未自动识别店铺 ID，请在商家版打开结算页面后再读取授权');
+  db.prepare('UPDATE platforms SET merchant_shop_id = ? WHERE id = ?').run(session.detectedShopId, platformId);
+  session.authorization = {
+    cookie: cookies.map(({ name, value }) => `${name}=${value}`).join('; '),
+    ksid: ksid ? decodeURIComponent(ksid) : undefined,
+    shopId: session.detectedShopId,
+    cookieCount: cookies.length,
+    capturedAt: new Date().toISOString(),
+  };
+  session.loginStatus = 'ok';
+  await saveStorageState(platformId, session.context);
+  return session.authorization;
+}
+
+function beijingToday() {
+  const parts = new Intl.DateTimeFormat('en', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' })
+    .formatToParts(new Date()).reduce((all, part) => ({ ...all, [part.type]: part.value }), {});
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+function dayRange(date) {
+  const normalized = date || beijingToday();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized)) throw new Error('日期格式必须为 YYYY-MM-DD');
+  const [year, month, day] = normalized.split('-').map(Number);
+  const checked = new Date(Date.UTC(year, month - 1, day));
+  if (checked.getUTCFullYear() !== year || checked.getUTCMonth() !== month - 1 || checked.getUTCDate() !== day) throw new Error('日期格式必须为 YYYY-MM-DD');
+  const start = new Date(`${normalized}T00:00:00+08:00`).getTime();
+  return { date: normalized, start, end: start + 86_399_999 };
+}
+
+function dateSequence(startDate, endDate, maxDays = 366) {
+  const start = dayRange(startDate).date; const end = dayRange(endDate).date;
+  if (start > end) throw new Error('开始日期不能晚于结束日期');
+  const dates = [];
+  for (let timestamp = Date.parse(`${start}T00:00:00Z`); timestamp <= Date.parse(`${end}T00:00:00Z`); timestamp += 86_400_000) {
+    dates.push(new Date(timestamp).toISOString().slice(0, 10));
+    if (dates.length > maxDays) throw new Error(`单次最多补录 ${maxDays} 天历史数据`);
+  }
+  return dates;
+}
+
+function sumMoney(...values) { return values.reduce((total, value) => total + number(value), 0).toFixed(2); }
+
+async function queryTaobaoSettlement(platform, range, auth, settleStatus) {
+  const currentPlatform = platformById(platform.id);
+  const headers = {
+    accept: '*/*', 'content-type': 'application/json', cookie: auth.cookie,
+    'current-shop-id': currentPlatform.merchant_shop_id, origin: 'https://napos-bill-pc.faas.ele.me',
+    referer: billUrl, 'x-agw-biz-context': `currentShopId=${currentPlatform.merchant_shop_id}`,
+  };
+  if (auth.ksid) headers.ksid = auth.ksid;
+  const response = await fetch(queryUrl, {
+    method: 'POST', headers,
+    body: JSON.stringify({ params: [{
+      shopId: Number(currentPlatform.merchant_shop_id), settleStatus, pageNo: 1, pageSize: 10,
+      startBillDate: range.start, endBillDate: range.end,
+    }] }),
+  });
+  const payload = await response.json();
+  if (!response.ok || !payload.success) throw new Error(payload.resultMsg || payload.resultMessage || '淘宝闪购结算接口请求失败');
+  return { status: settleStatus, data: payload.data || {}, payload };
+}
+
+function taobaoHistoricalPerformance(range, pending) {
+  const pendingData = pending.data;
+  return {
+    businessDate: range.date,
+    settleAmount: number(pendingData.settleAmount).toFixed(2),
+    orderTransAmount: number(pendingData.orderTransAmount).toFixed(2),
+    otherTransAmount: number(pendingData.otherTransAmount).toFixed(2),
+    recordCount: undefined,
+    expectedIncome: undefined, actualIncome: undefined, averageOrderValue: undefined,
+    pendingIncome: number(pendingData.settleAmount).toFixed(2),
+    list: [{ settleStatus: 'TO_BE_SETTLED', list: pendingData.list || [] }],
+    payload: { metricSource: 'pending-settlement-history', pending: pending.payload },
+  };
+}
+
+function taobaoTodayPerformance(range, pending, dashboard) {
+  const data = dashboard.payload?.data;
+  const expectedIncome = numeric(data?.income?.itemValue);
+  const recordCount = numeric(data?.validOrder?.itemValue);
+  const orderAmount = numeric(data?.orderAmount?.itemValue);
+  if (!dashboard.payload || dashboard.status < 200 || dashboard.status >= 300 || dashboard.payload.code !== 0 || !data) {
+    throw new Error(dashboard.payload?.message || '淘宝闪购商家首页经营概况请求失败');
+  }
+  if (!Number.isFinite(expectedIncome) || !Number.isFinite(recordCount) || !Number.isFinite(orderAmount)) {
+    throw new Error('淘宝闪购商家首页经营概况数据格式异常');
+  }
+  return {
+    businessDate: range.date,
+    // 兼容旧字段；页面及推送统一使用 expected_income / actual_income。
+    settleAmount: expectedIncome.toFixed(2),
+    orderTransAmount: orderAmount.toFixed(2),
+    otherTransAmount: '0.00',
+    recordCount,
+    expectedIncome: expectedIncome.toFixed(2), actualIncome: undefined,
+    // 财务账单页“待结算”的结算金额，与商家首页的预计收入分开统计。
+    pendingIncome: number(pending.data.settleAmount).toFixed(2),
+    averageOrderValue: recordCount ? Number((expectedIncome / recordCount).toFixed(2)) : undefined,
+    list: [{ metricSource: 'merchant-dashboard', income: data.income, validOrder: data.validOrder, orderAmount: data.orderAmount }],
+    payload: { metricSource: 'merchant-dashboard', dashboard: dashboard.payload, pending: pending.payload },
+  };
+}
+
+async function queryTaobaoDashboardMetrics(platform) {
+  const session = await sessionFor(platform.id);
+  const currentPlatform = platformById(platform.id);
+  if (!/^\d{6,}$/.test(String(currentPlatform.merchant_shop_id))) throw new Error('尚未自动识别淘宝闪购店铺 ID，请重新读取授权');
+  session.taobaoDashboardResponse = undefined;
+  const responsePromise = session.page.waitForResponse(
+    (response) => new URL(response.url()).pathname === '/api/naposOverview/queryOverviewRealTimeData',
+    { timeout: 35_000 },
+  ).then(async (response) => ({ status: response.status(), payload: await response.json(), url: response.url() }));
+  await session.page.goto(taobaoDashboardUrl(currentPlatform.merchant_shop_id), { waitUntil: 'domcontentloaded', timeout: 45_000 });
+  let dashboard;
+  try { dashboard = await responsePromise; }
+  catch {
+    if (session.page.url().includes('/login')) throw new Error('淘宝闪购登录态已失效，请重新登录');
+    throw new Error('未获取到淘宝闪购商家首页经营概况，请稍后重试');
+  }
+  await saveStorageState(platform.id, session.context);
+  return dashboard;
+}
+
+async function queryTaobaoFlashWithAuth(platform, date, auth) {
+  const range = dayRange(date);
+  if (range.date === beijingToday()) {
+    const [pending, dashboard] = await Promise.all([
+      queryTaobaoSettlement(platform, range, auth, 'TO_BE_SETTLED'),
+      queryTaobaoDashboardMetrics(platform),
+    ]);
+    return taobaoTodayPerformance(range, pending, dashboard);
+  }
+  const pending = await queryTaobaoSettlement(platform, range, auth, 'TO_BE_SETTLED');
+  return taobaoHistoricalPerformance(range, pending);
+}
+
+async function queryTaobaoFlash(platform, date) {
+  const auth = await captureAuthorization(platform.id);
+  return queryTaobaoFlashWithAuth(platform, date, auth);
+}
+
+async function queryTaobaoFlashRange(platform, startDate, endDate) {
+  const auth = await captureAuthorization(platform.id);
+  const performances = [];
+  for (const date of dateSequence(startDate, endDate)) performances.push(await queryTaobaoFlashWithAuth(platform, date, auth));
+  return performances;
+}
+
+function jdNumericCandidates(value, path = '', candidates = []) {
+  if (Array.isArray(value)) {
+    value.forEach((item, index) => jdNumericCandidates(item, `${path}[${index}]`, candidates));
+    return candidates;
+  }
+  if (!value || typeof value !== 'object') return candidates;
+  for (const [key, item] of Object.entries(value)) {
+    const nextPath = path ? `${path}.${key}` : key;
+    const textNumber = typeof item === 'string' ? item.replaceAll(',', '').match(/-?\d+(?:\.\d+)?/)?.[0] : undefined;
+    const numeric = typeof item === 'number' ? item : textNumber === undefined ? undefined : Number(textNumber);
+    if (Number.isFinite(numeric)) candidates.push({ key, path: nextPath, value: numeric });
+    else jdNumericCandidates(item, nextPath, candidates);
+  }
+  return candidates;
+}
+
+function jdAmountCandidate(value) {
+  const scores = new Map([
+    ['expectedincome', 100], ['estimateincome', 98], ['estimatedincome', 98], ['predictincome', 96], ['predictedincome', 96],
+    ['forecastincome', 94], ['incomeamount', 80], ['settleamount', 75], ['actualincome', 72], ['income', 60], ['amount', 40],
+  ]);
+  const ranked = jdNumericCandidates(value).map((candidate) => {
+    const normalized = candidate.key.toLowerCase().replaceAll('_', '');
+    const score = scores.get(normalized) || [...scores].find(([key]) => normalized.includes(key))?.[1] || 0;
+    return { ...candidate, score };
+  }).filter((candidate) => candidate.score > 0 && Math.abs(candidate.value) < 10_000_000);
+  return ranked.sort((left, right) => right.score - left.score)[0];
+}
+
+function jdDateValue(record, month = '') {
+  for (const [key, value] of Object.entries(record)) {
+    if (!/(date|day|daily)/i.test(key)) continue;
+    const matched = String(value).match(/\d{4}[-/]\d{2}[-/]\d{2}/)?.[0];
+    if (matched) return matched.replaceAll('/', '-');
+    if (key === 'daily' && /^\d{1,2}$/.test(String(value)) && month) return `${month}-${String(value).padStart(2, '0')}`;
+  }
+  return undefined;
+}
+
+function jdMonthlyRecords(value, records = []) {
+  if (Array.isArray(value)) {
+    if (value.some((item) => item && typeof item === 'object' && !Array.isArray(item) && jdDateValue(item, '2000-01'))) records.push(...value);
+    else value.forEach((item) => jdMonthlyRecords(item, records));
+  } else if (value && typeof value === 'object') Object.values(value).forEach((item) => jdMonthlyRecords(item, records));
+  return records;
+}
+
+function jdPayloadShape(value, path = '', fields = []) {
+  if (Array.isArray(value)) {
+    if (value.length) jdPayloadShape(value[0], `${path}[]`, fields);
+    return fields;
+  }
+  if (!value || typeof value !== 'object') {
+    fields.push(`${path}:${typeof value}`);
+    return fields;
+  }
+  for (const [key, item] of Object.entries(value)) {
+    if (fields.length >= 40) break;
+    jdPayloadShape(item, path ? `${path}.${key}` : key, fields);
+  }
+  return fields;
+}
+
+function jdOverviewNodes(payload) {
+  const nodes = [];
+  const visit = (items) => {
+    for (const item of items || []) {
+      if (!item || typeof item !== 'object') continue;
+      nodes.push(item);
+      visit(item.children);
+    }
+  };
+  visit(payload?.body);
+  return nodes;
+}
+
+function jdOverviewMetric(payload, code) {
+  const node = jdOverviewNodes(payload).find((item) => item.index_code === code);
+  if (!node) return undefined;
+  const values = jdNumericCandidates(node.value);
+  if (values.length) return { ...values[0], path: `${code}.value.${values[0].path}` };
+  const scalar = typeof node.value === 'number' ? node.value : Number.parseFloat(String(node.value || '').replaceAll(',', ''));
+  return { key: 'value', path: `${code}.value`, value: Number.isFinite(scalar) ? scalar : 0 };
+}
+
+function jdOverviewAmount(payload) {
+  return jdOverviewMetric(payload, 'estimate_settlement_amount');
+}
+
+function jdMoneyText(value) {
+  const amount = Number.parseFloat(String(value ?? '').replace(/[¥￥,\s]/g, ''));
+  return Number.isFinite(amount) ? amount : undefined;
+}
+
+function jdTodayPerformance(date, overview, statement) {
+  const candidate = jdOverviewAmount(overview);
+  const order = jdOverviewMetric(overview, 'valid_ord_cnt');
+  const recordCount = Number(order?.value || 0);
+  if (!candidate) throw new Error('京东秒送最新版首页经营概览数据不完整');
+  // 临时口径：京东当天财务待结算与首页今日预计收入一致，后续再接入财务账单明细。
+  const pending = candidate.value;
+  return {
+    businessDate: date, settleAmount: pending.toFixed(2), orderTransAmount: candidate.value.toFixed(2), otherTransAmount: '0.00',
+    recordCount, expectedIncome: candidate.value.toFixed(2), actualIncome: undefined, pendingIncome: pending.toFixed(2),
+    averageOrderValue: recordCount ? candidate.value / recordCount : undefined,
+    list: statement.payload?.result?.processing?.subOrderList || [],
+    payload: { metricSource: 'jd-home-and-today-statement', overview, statement: statement.payload },
+  };
+}
+
+function jdOverviewShape(payload) {
+  return jdOverviewNodes(payload).slice(0, 20).map((item) => `${item.index_name || '-'}(${item.index_code || '-'})[${Object.keys(item.value || {}).join(',')}]`).join('、');
+}
+
+async function jdDailyOverview(platform, date) {
+  const session = await sessionFor(platform.id);
+  const currentPlatform = platformById(platform.id);
+  const shopId = currentPlatform.merchant_shop_id;
+  session.jdRealOverviewRequest = undefined;
+  session.jdRealOverviewResponse = undefined;
+  await session.page.goto(jdHomeUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+  try {
+    for (let attempt = 0; !session.jdRealOverviewResponse && attempt < 20; attempt += 1) await session.page.waitForTimeout(500);
+    if (session.jdRealOverviewResponse) {
+      const captured = session.jdRealOverviewResponse;
+      if (captured.status !== 200 || (captured.payload?.code !== undefined && Number(captured.payload.code) !== 0)) {
+        throw new Error(captured.payload?.msg || captured.payload?.message || '京东秒送最新版首页经营概览请求失败');
+      }
+      const detectedShopId = session.jdRealOverviewRequest?.body?.searchParam?.shop_id_list?.[0];
+      if (/^\d{6,}$/.test(String(detectedShopId || '')) && detectedShopId !== currentPlatform.merchant_shop_id) {
+        db.prepare('UPDATE platforms SET merchant_shop_id = ? WHERE id = ?').run(String(detectedShopId), platform.id);
+      }
+      return captured.payload;
+    }
+    const cookies = await session.context.cookies();
+    const cookie = cookies.filter(({ domain }) => /(^|\.)jddj\.com$|(^|\.)jd\.com$/.test(domain))
+      .map(({ name, value }) => `${name}=${value}`).join('; ');
+    const response = await fetch(jdDailyQueryUrl, {
+      method: 'POST',
+      headers: {
+        accept: 'application/json, text/plain, */*', 'content-type': 'application/json',
+        cookie, origin: 'https://store.jddj.com', referer: `${jdHomeUrl}?shopId=${encodeURIComponent(shopId)}`,
+        sno: String(shopId), 'x-requested-with': 'XMLHttpRequest',
+      },
+      body: JSON.stringify({
+        pageParam: { page_id: 46, module_id: 85 },
+        searchParam: { shop_id_list: [shopId], cur_date: date, dead_line: new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false }).format(new Date()) },
+      }),
+    });
+    const payload = { status: response.status, body: await response.json() };
+    if (payload.status !== 200 || (payload.body?.code !== undefined && Number(payload.body.code) !== 0)) {
+      throw new Error(payload.body?.msg || payload.body?.message || '京东秒送最新版首页经营概览请求失败');
+    }
+    return payload.body;
+  } catch (error) {
+    if (session.page.url().includes('/login')) throw new Error('京东秒送登录态已失效，请重新登录');
+    throw new Error(error.message || '未获取到京东秒送最新版首页经营概览');
+  }
+}
+
+function jdPerformance(date, payload, source, record = payload) {
+  const candidate = source === 'realOverview' ? jdOverviewAmount(payload)
+    : source === 'monthSettlement' ? jdNumericCandidates(record).find((item) => item.key === 'dailePayAmount' || item.key === 'dailyPayAmount')
+      : jdAmountCandidate(record);
+  if (!candidate) {
+    const shape = source === 'realOverview' ? jdOverviewShape(payload) : jdPayloadShape(record).join('、');
+    throw new Error(`京东秒送${source}响应未识别到收入字段：${shape}`);
+  }
+  const order = source === 'realOverview' ? jdOverviewMetric(payload, 'valid_ord_cnt') : jdNumericCandidates(record).find((item) => /^(order(count|num)|order_count|order_num)$/i.test(item.key));
+  const recordCount = Number(order?.value || 0);
+  const income = candidate.value.toFixed(2);
+  return {
+    businessDate: date, settleAmount: income, orderTransAmount: income, otherTransAmount: '0.00', recordCount,
+    expectedIncome: source === 'realOverview' ? income : undefined,
+    actualIncome: undefined,
+    pendingIncome: source === 'monthSettlement' ? income : undefined,
+    averageOrderValue: recordCount ? candidate.value / recordCount : undefined,
+    list: Array.isArray(record) ? record : [],
+    payload: { source, selectedField: candidate.path, payload },
+  };
+}
+
+async function queryJdDada(platform, date) {
+  const normalized = dayRange(date).date;
+  if (normalized !== beijingToday()) {
+    const performances = await queryJdDadaRange(platform, normalized, normalized);
+    return performances[0];
+  }
+  const auth = await captureJdAuthorization(platform.id);
+  const overview = await jdDailyOverview(platform, normalized);
+  const session = await sessionFor(platform.id);
+  session.jdTodaySummaryResponse = undefined;
+  await session.page.goto(`${jdStatementUrl}?shopId=${encodeURIComponent(auth.shopId)}`, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+  for (let attempt = 0; !session.jdTodaySummaryResponse && attempt < 25; attempt += 1) await session.page.waitForTimeout(400);
+  if (!session.jdTodaySummaryResponse) throw new Error('未获取到京东今日实时订单数据');
+  const performance = jdTodayPerformance(normalized, overview, session.jdTodaySummaryResponse);
+  await session.page.goto(jdHomeUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+  return performance;
+}
+
+async function jdMonthPayload(platform, month) {
+  const auth = await captureJdAuthorization(platform.id);
+  const session = await sessionFor(platform.id);
+  session.jdMonthResponse = undefined;
+  session.jdMonthRequest = undefined;
+  await session.page.goto(`${jdMonthUrl}?shopId=${encodeURIComponent(auth.shopId)}`, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+  await session.page.waitForTimeout(4_000);
+  if (session.jdMonthRequest?.month !== month) {
+    await session.page.getByText(month, { exact: true }).click({ timeout: 5_000 });
+    await session.page.waitForTimeout(3_000);
+  }
+  if (!session.jdMonthResponse || session.jdMonthRequest?.month !== month) throw new Error(`${month} 的京东月度账单与页面月份不一致（请求月份：${session.jdMonthRequest?.month || '未识别'}）`);
+  const payload = session.jdMonthResponse;
+  await session.page.goto(jdHomeUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+  return payload;
+}
+
+async function queryJdDadaRange(platform, startDate, endDate) {
+  const dates = dateSequence(startDate, endDate);
+  const datesByMonth = new Map();
+  for (const date of dates) {
+    const month = date.slice(0, 7);
+    datesByMonth.set(month, [...(datesByMonth.get(month) || []), date]);
+  }
+  const performances = [];
+  let lastPayload;
+  for (const [month, monthDates] of datesByMonth) {
+    const payload = await jdMonthPayload(platform, month);
+    lastPayload = payload;
+    const records = jdMonthlyRecords(payload);
+    for (const date of monthDates) {
+      const record = records.find((item) => jdDateValue(item, month) === date);
+      if (record) performances.push(jdPerformance(date, payload, 'monthSettlement', record));
+    }
+  }
+  if (performances.length === 0) {
+    const dailyPreview = lastPayload?.result?.dailyStatsInfoList?.slice(0, 10).map((item) => item.daily).join('、');
+    throw new Error(`所选日期范围暂无京东月度结算数据（daily：${dailyPreview || '无'}）`);
+  }
+  return performances;
+}
+
+async function meituanFinanceFrame(session) {
+  const cookies = await session.context.cookies();
+  const regionId = cookieValue(cookies, 'region_id');
+  const regionVersion = cookieValue(cookies, 'region_version');
+  const regionQuery = regionId && regionVersion ? `&region_id=${encodeURIComponent(regionId)}&region_version=${encodeURIComponent(regionVersion)}` : '';
+  const route = meituanFinanceRoute.replace('__TIME__', String(Date.now())).replace('#', `${regionQuery}#`);
+  await session.page.goto(route, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+  await session.page.waitForTimeout(4_000);
+  const financeFrame = () => session.page.frames().find((candidate) => {
+    try {
+      const url = new URL(candidate.url());
+      return url.origin === meituanFinanceOrigin && (
+        url.pathname.startsWith('/finance/page/pc/') || url.pathname === '/gw/static_resource/finance'
+      );
+    } catch { return false; }
+  });
+  let frame = financeFrame();
+  for (let attempt = 0; !frame && attempt < 8; attempt += 1) {
+    await session.page.waitForTimeout(1_000);
+    frame = financeFrame();
+  }
+  if (!frame) {
+    try {
+      await session.page.getByText('财务管理', { exact: true }).click({ timeout: 5_000 });
+      await session.page.getByText('财务统计', { exact: true }).click({ timeout: 5_000 });
+      await session.page.waitForTimeout(4_000);
+    } catch {
+      // 直达财务路由失败时保留原始页面错误。
+    }
+    frame = financeFrame();
+  }
+  if (!frame) throw new Error('未打开美团财务页面，请确认账号有财务权限或重新登录');
+  return frame;
+}
+
+async function meituanIncomeList(session, auth, frame, year, month) {
+  const startDate = `${year}/${String(month).padStart(2, '0')}/01`;
+  const endDate = `${year}/${String(month).padStart(2, '0')}/${String(new Date(year, month, 0).getDate()).padStart(2, '0')}`;
+  const captured = session.meituanIncomeResponse;
+  if (captured?.startDate === startDate && captured?.endDate === endDate) {
+    if (captured.status !== 200 || captured.payload.code !== 0) throw new Error(captured.payload.msg || '美团每日收入趋势接口请求失败');
+    return { incomeRows: Array.isArray(captured.payload.data) ? captured.payload.data : [], payload: captured.payload };
+  }
+  let signedUrl;
+  for (let attempt = 0; !signedUrl && attempt < 15; attempt += 1) {
+    signedUrl = await frame.evaluate(({ startDate, endDate }) => performance.getEntriesByType('resource').map((entry) => entry.name)
+      .filter((url) => url.includes('/finance/v4/h5/api/statistics/incomeList')).find((url) => {
+        const query = new URL(url).searchParams;
+        return query.get('startDate') === startDate && query.get('endDate') === endDate;
+      }), { startDate, endDate });
+    if (!signedUrl) await session.page.waitForTimeout(1_000);
+  }
+  if (signedUrl) {
+    const cookies = await session.context.cookies();
+    const cookie = cookies.filter(({ domain }) => /(^|\.)meituan\.com$/.test(domain)).map(({ name, value }) => `${name}=${value}`).join('; ');
+    const response = await fetch(signedUrl, { headers: { cookie, referer: frame.url(), origin: meituanFinanceOrigin, 'user-agent': 'Mozilla/5.0' } });
+    const payload = await response.json();
+    if (!response.ok || payload.code !== 0) throw new Error(payload.msg || '美团每日收入趋势接口请求失败');
+    return { incomeRows: Array.isArray(payload.data) ? payload.data : [], payload };
+  }
+  throw new Error('美团财务页未生成每日收入趋势请求，请稍后重试或重新登录');
+}
+
+function meituanBillDate(value) {
+  if (value === null || value === undefined) return undefined;
+  const matched = String(value).match(/\d{4}[-/]\d{2}[-/]\d{2}/)?.[0];
+  return matched?.replaceAll('/', '-');
+}
+
+function meituanSettlementRows(payload) {
+  const rows = [];
+  const data = payload?.data;
+  // 美团该接口的 dailyBillAmount 单位是分，外层 totalAmount 也是汇总分值，不能直接当元使用。
+  for (const billGroup of [data?.unSettledBills, data?.settledBills]) {
+    if (!Array.isArray(billGroup)) continue;
+    for (const bill of billGroup) {
+      if (!Array.isArray(bill?.dailyBills)) continue;
+      for (const dailyBill of bill.dailyBills) {
+        const date = meituanBillDate(dailyBill?.dailyBillDate);
+        const cents = numeric(dailyBill?.dailyBillAmount);
+        if (date && cents !== undefined) rows.push({ date, amount: cents / 100, raw: dailyBill });
+      }
+    }
+  }
+  return rows;
+}
+
+function meituanPendingAmount(payload, date) {
+  return meituanSettlementRows(payload).find((item) => item.date === date)?.amount;
+}
+
+function meituanTodayPerformance(range, business, settlement) {
+  const data = business.payload?.data;
+  const expectedIncome = numeric(data?.totalTurnover);
+  const recordCount = numeric(data?.validOrderCount);
+  const pendingIncome = meituanPendingAmount(settlement.payload, range.date);
+  if (business.status !== 200 || !data || !Number.isFinite(expectedIncome) || !Number.isFinite(recordCount)) throw new Error('美团商家首页经营概况数据格式异常');
+  if (pendingIncome === undefined) throw new Error(`${range.date} 暂无美团财务待结算数据`);
+  return {
+    businessDate: range.date,
+    settleAmount: pendingIncome.toFixed(2),
+    orderTransAmount: expectedIncome.toFixed(2),
+    otherTransAmount: '0.00',
+    recordCount,
+    expectedIncome: expectedIncome.toFixed(2), actualIncome: undefined,
+    pendingIncome: pendingIncome.toFixed(2), averageOrderValue: recordCount ? expectedIncome / recordCount : undefined,
+    list: meituanSettlementRows(settlement.payload).map((item) => item.raw),
+    payload: { metricSource: 'merchant-dashboard-and-reconciliation-settlement-list', business: business.payload, settlement: settlement.payload },
+  };
+}
+
+function meituanHistoricalPerformance(range, settlement) {
+  const pendingIncome = meituanPendingAmount(settlement.payload, range.date);
+  if (pendingIncome === undefined) throw new Error(`${range.date} 暂无美团财务账单数据`);
+  return {
+    businessDate: range.date, settleAmount: pendingIncome.toFixed(2), orderTransAmount: pendingIncome.toFixed(2), otherTransAmount: '0.00',
+    recordCount: undefined, expectedIncome: undefined, actualIncome: undefined, pendingIncome: pendingIncome.toFixed(2), averageOrderValue: undefined,
+    list: meituanSettlementRows(settlement.payload).map((item) => item.raw),
+    payload: { metricSource: 'reconciliation-settlement-list-history', settlement: settlement.payload },
+  };
+}
+
+async function meituanBusinessOverview(session) {
+  session.meituanBusinessResponse = undefined;
+  const responsePromise = session.page.waitForResponse((response) => new URL(response.url()).pathname === '/v2/index/r/businessOverview', { timeout: 35_000 })
+    .then(async (response) => ({ status: response.status(), payload: await response.json() }));
+  await session.page.goto(meituanHomeUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+  try { return await responsePromise; } catch { throw new Error('未获取到美团商家首页经营概况'); }
+}
+
+async function meituanReconciliationPageUrl(session, auth) {
+  const cookies = await session.context.cookies();
+  const pageUrl = new URL('/gw/static_resource/finance', meituanFinanceOrigin);
+  pageUrl.searchParams.set('_source', 'PC');
+  pageUrl.searchParams.set('token', auth.token);
+  pageUrl.searchParams.set('acctId', auth.acctId);
+  pageUrl.searchParams.set('wmPoiId', auth.shopId);
+  pageUrl.searchParams.set('region_id', cookieValue(cookies, 'region_id') || '');
+  pageUrl.searchParams.set('device_uuid', cookieValue(cookies, 'device_uuid') || '');
+  if (auth.bsid) pageUrl.searchParams.set('bsid', auth.bsid);
+  pageUrl.searchParams.set('appType', cookieValue(cookies, 'appType') || '3');
+  pageUrl.searchParams.set('fromPoiChange', 'false');
+  pageUrl.searchParams.set('userId', '');
+  pageUrl.searchParams.set('topOrigin', encodeURIComponent(meituanHomeUrl));
+  return pageUrl.toString();
+}
+
+async function meituanSettleBillFallback(session) {
+  const captured = session.meituanSettleListRequest;
+  if (!captured?.url) return undefined;
+  try {
+    const response = await session.context.request.get(captured.url, { headers: captured.headers });
+    const payload = await response.json();
+    if (response.status() !== 200 || (payload?.code !== undefined && Number(payload.code) !== 0)) return undefined;
+    return { status: response.status(), payload };
+  } catch {
+    return undefined;
+  }
+}
+
+async function meituanSettleBillData(session, auth) {
+  session.meituanSettleListResponse = undefined;
+  session.meituanSettleListRequest = undefined;
+  const financeUrl = await meituanReconciliationPageUrl(session, auth);
+  const responsePromise = session.page.waitForResponse(
+    (response) => new URL(response.url()).pathname === meituanSettleListPath,
+    { timeout: 60_000 },
+  ).then(async (response) => ({ status: response.status(), payload: await response.json() }));
+  let settlement;
+  try {
+    await session.page.goto(financeUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    settlement = await Promise.race([
+      responsePromise,
+      session.page.waitForTimeout(50_000).then(() => undefined),
+    ]);
+  } catch {
+    // 页面导航或响应读取失败时，尝试复用已捕获的动态签名请求。
+  }
+  if (!settlement) settlement = await meituanSettleBillFallback(session);
+  if (!settlement) throw new Error('未获取到美团对账首页账单信息，请确认页面已加载并保持登录状态');
+  if (settlement.status !== 200 || (settlement.payload?.code !== undefined && Number(settlement.payload.code) !== 0)) {
+    throw new Error(settlement.payload?.msg || '美团对账首页账单信息请求失败');
+  }
+  session.meituanSettleListResponse = settlement;
+  return settlement;
+}
+
+async function meituanQueryContext(platform) {
+  const session = await sessionFor(platform.id);
+  const auth = await captureMeituanAuthorization(platform.id);
+  session.meituanIncomeResponse = undefined;
+  const frame = await meituanFinanceFrame(session);
+  return { session, auth, frame };
+}
+
+async function queryMeituanWaimai(platform, date) {
+  const range = dayRange(date);
+  const session = await sessionFor(platform.id); const auth = await captureMeituanAuthorization(platform.id);
+  if (range.date === beijingToday()) return meituanTodayPerformance(range, await meituanBusinessOverview(session), await meituanSettleBillData(session, auth));
+  return meituanHistoricalPerformance(range, await meituanSettleBillData(session, auth));
+}
+
+async function queryMeituanWaimaiRange(platform, startDate, endDate) {
+  const dates = dateSequence(startDate, endDate);
+  const session = await sessionFor(platform.id); const auth = await captureMeituanAuthorization(platform.id);
+  const bills = await meituanSettleBillData(session, auth);
+  const performances = [];
+  for (const date of dates) {
+    const range = dayRange(date);
+    if (date === beijingToday()) performances.push(meituanTodayPerformance(range, await meituanBusinessOverview(session), bills));
+    else {
+      try { performances.push(meituanHistoricalPerformance(range, bills)); } catch { /* 没有对应日期账单时跳过。 */ }
+    }
+  }
+  if (performances.length === 0) throw new Error('所选日期范围暂无美团每日收入趋势数据');
+  return performances;
+}
+
+const adapters = {
+  taobao_flash: { query: queryTaobaoFlash, queryRange: queryTaobaoFlashRange },
+  meituan_waimai: { query: queryMeituanWaimai, queryRange: queryMeituanWaimaiRange },
+  jd_dada: { query: queryJdDada, queryRange: queryJdDadaRange },
+};
+
+function savePerformance(platformId, performance) {
+  db.prepare(`
+    INSERT INTO performances (platform_id, business_date, settle_amount, order_trans_amount, other_trans_amount, record_count, expected_income, actual_income, pending_income, average_order_value, order_count_available, payload_json, queried_at)
+    VALUES (@platformId, @businessDate, @settleAmount, @orderTransAmount, @otherTransAmount, @recordCount, @expectedIncome, @actualIncome, @pendingIncome, @averageOrderValue, @orderCountAvailable, @payloadJson, @queriedAt)
+    ON CONFLICT(platform_id, business_date) DO UPDATE SET
+      settle_amount = excluded.settle_amount, order_trans_amount = excluded.order_trans_amount, other_trans_amount = excluded.other_trans_amount,
+      record_count = excluded.record_count, expected_income = excluded.expected_income, actual_income = excluded.actual_income,
+      pending_income = excluded.pending_income, average_order_value = excluded.average_order_value, order_count_available = excluded.order_count_available, payload_json = excluded.payload_json, queried_at = excluded.queried_at
+  `).run({
+    platformId, ...performance,
+    recordCount: performance.recordCount ?? 0, orderCountAvailable: performance.recordCount === undefined ? 0 : 1,
+    expectedIncome: performance.expectedIncome ?? null, actualIncome: performance.actualIncome ?? null,
+    pendingIncome: performance.pendingIncome ?? null,
+    averageOrderValue: performance.averageOrderValue === undefined ? null : number(performance.averageOrderValue).toFixed(2),
+    payloadJson: JSON.stringify(performance.payload), queriedAt: new Date().toISOString(),
+  });
+}
+
+function readableError(error) {
+  const message = String(error?.message || error || '请求失败').split('\nCall log:')[0].trim();
+  if (/Navigation to .+ is interrupted by another navigation/i.test(message)) return '页面跳转被其他操作打断，请稍后重试';
+  if (/net::ERR_ABORTED/i.test(message)) return '页面加载被中断，请稍后重试';
+  if (/Target page, context or browser has been closed/i.test(message)) return '浏览器会话已关闭，请重新登录后再试';
+  return message;
+}
+
+async function queryAndSave(platformId, date) {
+  return withPlatformLock(platformId, async () => {
+    const platform = platformById(platformId);
+    const performance = await adapters[platform.type].query(platform, date);
+    savePerformance(platformId, performance);
+    return performance;
+  });
+}
+
+async function queryAndSaveRange(platformId, startDate, endDate) {
+  return withPlatformLock(platformId, async () => {
+    const dates = dateSequence(startDate, endDate);
+    const platform = platformById(platformId);
+    const performances = await adapters[platform.type].queryRange(platform, startDate, endDate);
+    const transaction = db.transaction((items) => items.forEach((item) => savePerformance(platformId, item)));
+    transaction(performances);
+    return { startDate, endDate, savedCount: performances.length, skippedCount: dates.length - performances.length };
+  });
+}
+
+function storedPerformance(platformId, date) {
+  return db.prepare('SELECT * FROM performances WHERE platform_id = ? AND business_date = ?').get(platformId, date);
+}
+
+function number(value) {
+  return numeric(value) ?? 0;
+}
+function numeric(value) {
+  if (value === null || value === undefined || value === '') return undefined;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  const parsed = Number.parseFloat(String(value).replace(/[￥¥,\s]/g, ''));
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+function money(value) { return number(value).toFixed(2); }
+
+function dashboard(userId, date) {
+  const queryDate = date || beijingToday();
+  const shops = db.prepare('SELECT * FROM shops WHERE user_id = ? ORDER BY name COLLATE NOCASE').all(userId);
+  const platforms = db.prepare('SELECT platforms.* FROM platforms JOIN shops ON shops.id = platforms.shop_id WHERE shops.user_id = ? ORDER BY platforms.shop_id, platforms.id').all(userId);
+  const performances = db.prepare(`SELECT performances.* FROM performances JOIN platforms ON platforms.id = performances.platform_id
+    JOIN shops ON shops.id = platforms.shop_id WHERE shops.user_id = ? AND performances.business_date = ?`).all(userId, queryDate);
+  const lastJob = db.prepare(`SELECT id, job_type, business_date, status, success_count, failure_count, error_message, started_at, finished_at
+    FROM sync_jobs WHERE user_id = ? ORDER BY id DESC LIMIT 1`).get(userId);
+  const recentJobs = db.prepare(`SELECT id, job_type, business_date, status, success_count, failure_count, error_message, started_at, finished_at
+    FROM sync_jobs WHERE user_id = ? ORDER BY id DESC LIMIT 6`).all(userId);
+  const recordByPlatform = new Map(performances.map((record) => [record.platform_id, record]));
+  return {
+    date: queryDate,
+    shops: shops.map((shop) => {
+      const items = platforms.filter((platform) => platform.shop_id === shop.id).map((platform) => {
+        const record = recordByPlatform.get(platform.id);
+        const session = sessions.get(platform.id);
+        const authorizationStatus = session?.loginStatus || (hasSavedStorageState(platform.id) ? 'checking' : 'expired');
+        return {
+          ...platform, platformName: platformTypes[platform.type]?.name || platform.type,
+          authorized: authorizationStatus === 'ok' || Boolean(session?.authorization) || hasSavedStorageState(platform.id),
+          authorizationStatus, cookieCount: session?.authorization?.cookieCount || 0,
+          detectedShopId: session?.detectedShopId || undefined,
+          performance: record && { ...record, list: JSON.parse(record.payload_json).data?.list || JSON.parse(record.payload_json).list || [] },
+        };
+      });
+      return {
+        ...shop, platforms: items,
+        expectedTotal: money(items.reduce((sum, item) => sum + number(item.performance?.expected_income), 0)),
+        pendingTotal: money(items.reduce((sum, item) => sum + number(item.performance?.pending_income), 0)),
+        orderTotal: items.reduce((sum, item) => sum + (item.performance?.order_count_available === 0 ? 0 : Number(item.performance?.record_count || 0)), 0),
+      };
+    }),
+    dingtalk: dingTalkStatus(userId), settings: publicUserSettings(userId), lastJob, recentJobs,
+  };
+}
+
+function encrypt(value) {
+  const iv = randomBytes(12); const cipher = createCipheriv('aes-256-gcm', settingsKey, iv);
+  const content = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+  return [iv.toString('base64url'), cipher.getAuthTag().toString('base64url'), content.toString('base64url')].join('.');
+}
+
+function decrypt(value) {
+  const [iv, tag, content] = value.split('.').map((part) => Buffer.from(part, 'base64url'));
+  const decipher = createDecipheriv('aes-256-gcm', settingsKey, iv); decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(content), decipher.final()]).toString('utf8');
+}
+function decryptOrUndefined(value) {
+  if (!value) return undefined;
+  try { return decrypt(value); } catch { return undefined; }
+}
+
+function getSetting(key) { return db.prepare('SELECT value FROM settings WHERE key = ?').get(key)?.value; }
+function putSetting(key, value) {
+  db.prepare(`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`).run(key, encrypt(value));
+}
+
+function dingTalkConfig(userId) {
+  const settings = userId ? userSettings(userId) : undefined;
+  // 环境变量必须作为同一台机器人的完整配置使用，避免拿页面中另一台机器人的密钥签名。
+  if (process.env.DINGTALK_WEBHOOK_TOKEN) return { token: process.env.DINGTALK_WEBHOOK_TOKEN, secret: process.env.DINGTALK_WEBHOOK_SECRET || undefined };
+  const token = decryptOrUndefined(settings?.dingtalk_token) || decryptOrUndefined(getSetting('dingtalk_token'));
+  const secret = decryptOrUndefined(settings?.dingtalk_secret) || decryptOrUndefined(getSetting('dingtalk_secret'));
+  return { token, secret };
+}
+
+function dingTalkStatus(userId) {
+  const fromEnvironment = Boolean(process.env.DINGTALK_WEBHOOK_TOKEN);
+  const { token, secret } = dingTalkConfig(userId);
+  return { configured: Boolean(token), signed: Boolean(secret), fromEnvironment, tokenConfigured: Boolean(token) };
+}
+
+function dingTalkWebhookUrl(token, secret, timestamp = Date.now()) {
+  const url = new URL('https://oapi.dingtalk.com/robot/send');
+  url.searchParams.set('access_token', token);
+  if (secret) {
+    const sign = createHmac('sha256', secret).update(`${timestamp}\n${secret}`).digest('base64');
+    url.searchParams.set('timestamp', String(timestamp));
+    url.searchParams.set('sign', sign);
+  }
+  return url.toString();
+}
+
+function metricSummary(rows, key, formatter) {
+  const available = rows.map((row) => numeric(row[key])).filter((value) => value !== undefined);
+  if (!available.length) return '暂未提供';
+  const value = formatter(available.reduce((sum, item) => sum + item, 0));
+  return available.length === rows.length ? value : `${value}（部分平台暂未提供）`;
+}
+
+function averageSummary(rows) {
+  const available = rows.filter((row) => numeric(row.expectedIncome) !== undefined && numeric(row.recordCount) !== undefined && numeric(row.recordCount) > 0);
+  if (!available.length) return '暂未提供';
+  const expected = available.reduce((sum, row) => sum + numeric(row.expectedIncome), 0);
+  const orders = available.reduce((sum, row) => sum + numeric(row.recordCount), 0);
+  const value = `¥${money(expected / orders)}`;
+  return available.length === rows.length ? value : `${value}（部分平台暂未提供）`;
+}
+
+function performanceSummaryLines(rows, prefix = '', includeAverage = false) {
+  const lines = [
+    `${prefix}预计收入：${metricSummary(rows, 'expectedIncome', (value) => `¥${money(value)}`)}`,
+    `${prefix}财务待结算：${metricSummary(rows, 'pendingIncome', (value) => `¥${money(value)}`)}`,
+    `${prefix}有效订单：${metricSummary(rows, 'recordCount', (value) => `${value} 单`)}`,
+  ];
+  if (includeAverage) lines.push(`${prefix}综合客单价：${averageSummary(rows)}`);
+  return lines;
+}
+
+function formatDingTalkContent(title, rows, failures = [], generatedAt = new Date()) {
+  const shops = new Map();
+  for (const row of rows) {
+    const shopName = row.shopName || '未命名门店';
+    if (!shops.has(shopName)) shops.set(shopName, []);
+    shops.get(shopName).push(row);
+  }
+  const shopSections = [...shops.entries()].flatMap(([shopName, platformRows]) => [
+    '',
+    shopName,
+    `门店汇总：${performanceSummaryLines(platformRows).join('｜')}`,
+    ...platformRows.flatMap((row) => [
+      `  ${row.platformName} · ${row.platformShopName}`,
+      `  预计收入：${numeric(row.expectedIncome) === undefined ? '暂未提供' : `¥${money(row.expectedIncome)}`}｜财务待结算：${numeric(row.pendingIncome) === undefined ? '暂未提供' : `¥${money(row.pendingIncome)}`}`,
+      `  有效订单：${numeric(row.recordCount) === undefined ? '暂未提供' : `${numeric(row.recordCount)} 单`}｜客单价：${numeric(row.averageOrderValue) === undefined ? '暂未提供' : `¥${money(row.averageOrderValue)}`}`,
+    ]),
+  ]);
+  const content = [
+    `【业绩日报】${title}`,
+    ...shopSections,
+    ...(shops.size > 1 ? ['', '全部门店汇总', ...performanceSummaryLines(rows, '', true)] : []),
+    ...(failures.length ? ['', '未同步成功', ...failures.map((item) => `- ${item.name}：${item.error}`)] : []),
+    '',
+    `生成时间：${new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false }).format(generatedAt)}`,
+  ].join('\n');
+  return content;
+}
+
+async function pushDingTalk(userId, title, rows, failures = []) {
+  const { token, secret } = dingTalkConfig(userId);
+  if (!token) throw new Error('请先配置钉钉 Webhook Token');
+  const content = formatDingTalkContent(title, rows, failures);
+  const response = await fetch(dingTalkWebhookUrl(token, secret), {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ msgtype: 'text', text: { content } }),
+  });
+  const result = await response.json();
+  if (!response.ok || result.errcode !== 0) throw new Error(result.errmsg || '钉钉推送失败');
+}
+
+async function performanceForPush(platform, date, { refresh = true } = {}) {
+  if (refresh) return queryAndSave(platform.id, date);
+  const record = storedPerformance(platform.id, date);
+  if (!record) throw new Error(`${date} 尚无已同步业绩，请先同步或勾选“先刷新数据再推送”`);
+  return record;
+}
+
+function performancePushRow(platform, record) {
+  const recordCount = record.order_count_available === 0 ? undefined : (record.record_count ?? record.recordCount);
+  const expectedIncome = record.expected_income ?? record.expectedIncome;
+  const storedAverage = record.average_order_value ?? record.averageOrderValue;
+  return {
+    shopName: platform.shop_name,
+    platformName: platformTypes[platform.type]?.name || platform.type,
+    platformShopName: platform.name,
+    platformId: platform.id,
+    type: platform.type,
+    recordCount,
+    expectedIncome,
+    actualIncome: record.actual_income ?? record.actualIncome,
+    pendingIncome: record.pending_income ?? record.pendingIncome,
+    averageOrderValue: storedAverage ?? (recordCount ? Number((number(expectedIncome) / Number(recordCount)).toFixed(2)) : undefined),
+    orderTransAmount: record.order_trans_amount ?? record.orderTransAmount,
+  };
+}
+
+async function checkPlatformAuthorization(platformId) {
+  return withPlatformLock(platformId, async () => {
+    const platform = platformById(platformId);
+    try {
+      const authorization = await captureAuthorization(platform.id);
+      const session = sessions.get(platform.id);
+      if (session) session.loginStatus = 'ok';
+      return { ok: true, platform, cookieCount: authorization.cookieCount, checkedAt: new Date().toISOString() };
+    } catch (error) {
+      const session = sessions.get(platform.id);
+      if (session) session.loginStatus = 'expired';
+      return { ok: false, platform, error: readableError(error), checkedAt: new Date().toISOString() };
+    }
+  });
+}
+
+function userPlatforms(userId) {
+  return db.prepare(`SELECT platforms.*, shops.name AS shop_name FROM platforms
+    JOIN shops ON shops.id = platforms.shop_id WHERE shops.user_id = ? AND platforms.enabled = 1 ORDER BY shops.id, platforms.id`).all(userId);
+}
+
+async function collectUserPerformances(userId, date, { forceQuery = false } = {}) {
+  const rows = [];
+  const failures = [];
+  for (const platform of userPlatforms(userId)) {
+    const label = `${platform.shop_name} · ${platform.name}`;
+    try {
+      const record = forceQuery ? await queryAndSave(platform.id, date) : await performanceForPush(platform, date);
+      rows.push(performancePushRow(platform, record));
+    } catch (error) {
+      const message = readableError(error);
+      if (/尚未登录|登录态已失效|未获取到.*会话|会话 Cookie/i.test(message)) {
+        const session = sessions.get(platform.id);
+        if (session) session.loginStatus = 'expired';
+      }
+      failures.push({ name: label, error: message });
+    }
+  }
+  return { rows, failures };
+}
+
+function beijingClock() {
+  const parts = new Intl.DateTimeFormat('en', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+    .formatToParts(new Date()).reduce((all, part) => ({ ...all, [part.type]: part.value }), {});
+  return { date: `${parts.year}-${parts.month}-${parts.day}`, time: `${parts.hour}:${parts.minute}` };
+}
+
+function previousBeijingDay(date) {
+  return new Date(Date.parse(`${date}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+}
+
+async function executeScheduledJob(user, jobType, businessDate, jobId) {
+  try {
+    const result = await collectUserPerformances(user.id, businessDate, { forceQuery: true });
+    if (jobType.startsWith('daily_push')) await pushDingTalk(user.id, businessDate, result.rows, result.failures);
+    db.prepare(`UPDATE sync_jobs SET status = ?, success_count = ?, failure_count = ?, error_message = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ?`)
+      .run(result.failures.length ? 'partial' : 'success', result.rows.length, result.failures.length, result.failures.map((item) => `${item.name}: ${item.error}`).join('\n') || null, jobId);
+    return result;
+  } catch (error) {
+    db.prepare(`UPDATE sync_jobs SET status = 'failed', error_message = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ?`)
+      .run(readableError(error), jobId);
+    throw error;
+  }
+}
+
+async function runScheduledJob(user, jobType, businessDate) {
+  const claimed = db.prepare(`INSERT OR IGNORE INTO sync_jobs (user_id, job_type, business_date, status)
+    VALUES (?, ?, ?, 'running')`).run(user.id, jobType, businessDate);
+  if (!claimed.changes) return { skipped: true };
+  return executeScheduledJob(user, jobType, businessDate, claimed.lastInsertRowid);
+}
+
+async function retryScheduledJob(user, jobId) {
+  const job = db.prepare('SELECT * FROM sync_jobs WHERE id = ? AND user_id = ?').get(jobId, user.id);
+  if (!job) { const error = new Error('任务不存在'); error.status = 404; throw error; }
+  if (job.status === 'running') throw new Error('任务正在执行，请稍后查看结果');
+  db.prepare(`UPDATE sync_jobs SET status = 'running', success_count = 0, failure_count = 0, error_message = NULL,
+    started_at = CURRENT_TIMESTAMP, finished_at = NULL WHERE id = ?`).run(job.id);
+  return executeScheduledJob(user, job.job_type, job.business_date, job.id);
+}
+
+let schedulerRunning = false;
+async function runScheduler() {
+  if (schedulerRunning) return;
+  schedulerRunning = true;
+  try {
+    const now = beijingClock();
+    const users = db.prepare('SELECT * FROM users WHERE enabled = 1').all();
+    for (const user of users) {
+      const settings = userSettings(user.id);
+      const pushTimes = String(settings.push_times || settings.push_time || '14:00,22:30').split(',').map((time) => time.trim()).filter(Boolean);
+      if (settings.push_enabled && pushTimes.includes(now.time)) await runScheduledJob(user, `daily_push_${now.time}`, now.date);
+      if (settings.sync_enabled && settings.sync_time === now.time) await runScheduledJob(user, 'previous_day_sync', previousBeijingDay(now.date));
+    }
+  } catch (error) {
+    console.error(`定时任务扫描失败：${error.message || error}`);
+  } finally { schedulerRunning = false; }
+}
+
+const contentTypes = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'application/javascript; charset=utf-8' };
+async function serveStatic(pathname, response) {
+  const filename = pathname === '/' ? 'public/index.html' : pathname === '/login' ? 'public/login.html' : `public${pathname}`;
+  try {
+    const content = await readFile(new URL(filename, import.meta.url));
+    response.writeHead(200, {
+      'content-type': contentTypes[filename.slice(filename.lastIndexOf('.'))] || 'application/octet-stream',
+      'cache-control': 'no-store',
+    }); response.end(content);
+  } catch { response.writeHead(404).end('Not found'); }
+}
+
+async function bodyOf(request) {
+  let body = ''; for await (const chunk of request) body += chunk;
+  return body ? JSON.parse(body) : {};
+}
+function idFrom(pathname, pattern) { return Number(pathname.match(pattern)?.[1]); }
+function json(response, payload, status = 200) { response.writeHead(status, { 'content-type': 'application/json' }); response.end(JSON.stringify(payload)); }
+
+const vncTarget = { host: '127.0.0.1', port: 6080 };
+
+function vncPath(pathname) {
+  const targetPath = pathname.slice('/vnc'.length);
+  return targetPath || '/';
+}
+
+function proxyVncHttp(request, response, url) {
+  if (!currentUser(request)) return json(response, { error: '请先登录' }, 401);
+  const target = httpRequest({
+    ...vncTarget,
+    method: request.method,
+    path: `${vncPath(url.pathname)}${url.search}`,
+    headers: { ...request.headers, host: '127.0.0.1:6080' },
+  }, (targetResponse) => {
+    response.writeHead(targetResponse.statusCode || 502, targetResponse.statusMessage ? { ...targetResponse.headers } : targetResponse.headers);
+    targetResponse.pipe(response);
+  });
+  target.on('error', (error) => {
+    if (!response.headersSent) response.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
+    response.end(`VNC 代理不可用：${error.message}`);
+  });
+  request.pipe(target);
+}
+
+function proxyVncWebSocket(request, socket, head, url, targetPath = vncPath(url.pathname)) {
+  const crlf = String.fromCharCode(13, 10);
+  if (!currentUser(request)) {
+    socket.write(['HTTP/1.1 401 Unauthorized', 'Content-Length: 0', 'Connection: close', '', ''].join(crlf));
+    socket.end();
+    return;
+  }
+  const target = httpRequest({
+    ...vncTarget,
+    method: 'GET',
+    path: `${targetPath}${url.search}`,
+    headers: { ...request.headers, host: '127.0.0.1:6080' },
+  });
+  target.on('upgrade', (targetResponse, targetSocket, targetHead) => {
+    const statusLine = `HTTP/${targetResponse.httpVersion} ${targetResponse.statusCode} ${targetResponse.statusMessage || ''}`.trim();
+    const responseHeaders = targetResponse.rawHeaders.reduce((lines, value, index, headers) => {
+      if (index % 2 === 0) lines.push(`${value}: ${headers[index + 1]}`);
+      return lines;
+    }, []);
+    socket.write([statusLine, ...responseHeaders, '', ''].join(crlf));
+    if (targetHead.length) socket.write(targetHead);
+    if (head.length) targetSocket.write(head);
+    targetSocket.pipe(socket);
+    socket.pipe(targetSocket);
+    targetSocket.on('error', () => socket.destroy());
+    socket.on('error', () => targetSocket.destroy());
+  });
+  target.on('response', (targetResponse) => {
+    socket.end([
+      `HTTP/1.1 ${targetResponse.statusCode || 502} ${targetResponse.statusMessage || 'Bad Gateway'}`,
+      'Content-Length: 0', 'Connection: close', '', '',
+    ].join(crlf));
+  });
+  target.on('error', () => socket.destroy());
+  target.end();
+}
+
+const server = createServer(async (request, response) => {
+  try {
+    const url = new URL(request.url, `http://${request.headers.host}`); const { pathname } = url;
+    if (pathname === '/vnc' || pathname.startsWith('/vnc/')) return proxyVncHttp(request, response, url);
+    if (request.method === 'GET' && pathname === '/api/auth/status') {
+      const user = currentUser(request);
+      return json(response, { authenticated: Boolean(user), user: user && { id: user.id, username: user.username } });
+    }
+    if (request.method === 'POST' && pathname === '/api/auth/login') {
+      const { username, password } = await bodyOf(request);
+      const user = db.prepare('SELECT * FROM users WHERE username = ? AND enabled = 1').get(String(username || '').trim());
+      if (!user || !passwordMatches(String(password || ''), user.password_hash)) { const error = new Error('用户名或密码错误'); error.status = 401; throw error; }
+      setSessionCookie(response, issueSession(user.id));
+      return json(response, { authenticated: true, user: { id: user.id, username: user.username } });
+    }
+    if (request.method === 'POST' && pathname === '/api/auth/logout') {
+      expireSession(request); setSessionCookie(response, '', 0); return response.writeHead(204).end();
+    }
+    const user = pathname.startsWith('/api/') ? requireUser(request) : undefined;
+    if (request.method === 'GET' && pathname === '/api/dashboard') {
+      const userAgent = String(request.headers['user-agent'] || '');
+      const mobileClient = /Android|webOS|iPhone|iPad|iPod|Mobile/i.test(userAgent);
+      const detectedDesktopUrl = process.env.REMOTE_DESKTOP === 'true'
+        ? `/vnc/vnc.html?autoconnect=1&path=websockify&resize=${mobileClient ? 'scale' : 'remote'}&view_clip=false&view_only=false&reconnect=1`
+        : '';
+      return json(response, { ...dashboard(user.id, url.searchParams.get('date')), platformTypes, remoteDesktopUrl: detectedDesktopUrl });
+    }
+    if (request.method === 'POST' && pathname === '/api/shops') {
+      const { name } = await bodyOf(request); if (!name?.trim()) throw new Error('请输入店铺名称');
+      const result = db.prepare('INSERT INTO shops (name, user_id) VALUES (?, ?)').run(name.trim(), user.id); return json(response, { id: result.lastInsertRowid }, 201);
+    }
+    const shopId = idFrom(pathname, /^\/api\/shops\/(\d+)$/);
+    if (request.method === 'DELETE' && shopId) {
+      const result = db.prepare('DELETE FROM shops WHERE id = ? AND user_id = ?').run(shopId, user.id);
+      if (!result.changes) { const error = new Error('门店不存在'); error.status = 404; throw error; }
+      return response.writeHead(204).end();
+    }
+    const platformsShopId = idFrom(pathname, /^\/api\/shops\/(\d+)\/platforms$/);
+    if (request.method === 'POST' && platformsShopId) {
+      const { type, name } = await bodyOf(request);
+      if (!platformTypes[type]) throw new Error('暂不支持此平台');
+      if (!name?.trim()) throw new Error('请输入平台名称');
+      if (!db.prepare('SELECT 1 FROM shops WHERE id = ? AND user_id = ?').get(platformsShopId, user.id)) { const error = new Error('门店不存在'); error.status = 404; throw error; }
+      const result = db.prepare('INSERT INTO platforms (shop_id, type, name, merchant_shop_id) VALUES (?, ?, ?, ?)').run(platformsShopId, type, name.trim(), `pending-${randomBytes(6).toString('hex')}`);
+      return json(response, { id: result.lastInsertRowid }, 201);
+    }
+    const platformId = idFrom(pathname, /^\/api\/platforms\/(\d+)$/);
+    if (request.method === 'PATCH' && platformId) {
+      const { name } = await bodyOf(request);
+      if (!name?.trim()) throw new Error('请输入平台名称');
+      platformById(platformId, user.id);
+      db.prepare('UPDATE platforms SET name = ? WHERE id = ?').run(name.trim(), platformId);
+      return response.writeHead(204).end();
+    }
+    if (request.method === 'DELETE' && platformId) {
+      platformById(platformId, user.id);
+      await withPlatformLock(platformId, async () => {
+        await sessions.get(platformId)?.context.close();
+        sessions.delete(platformId);
+        db.prepare('DELETE FROM platforms WHERE id = ?').run(platformId);
+      });
+      return response.writeHead(204).end();
+    }
+    const loginId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/login$/);
+    if (request.method === 'POST' && loginId) { platformById(loginId, user.id); await openLogin(loginId); return response.writeHead(204).end(); }
+    const loginStateId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/login\/state$/);
+    if (request.method === 'GET' && loginStateId) { platformById(loginStateId, user.id); return json(response, await remoteLoginState(loginStateId)); }
+    const loginActionId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/login\/action$/);
+    if (request.method === 'POST' && loginActionId) { platformById(loginActionId, user.id); return json(response, await remoteLoginAction(loginActionId, await bodyOf(request))); }
+    const authId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/authorization$/);
+    if (request.method === 'POST' && authId) {
+      platformById(authId, user.id);
+      const auth = await withPlatformLock(authId, () => captureAuthorization(authId));
+      return json(response, { authorized: true, cookieCount: auth.cookieCount, capturedAt: auth.capturedAt });
+    }
+    const healthId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/login\/check$/);
+    if (request.method === 'POST' && healthId) { platformById(healthId, user.id); return json(response, await checkPlatformAuthorization(healthId)); }
+    const queryId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/query$/);
+    if (request.method === 'POST' && queryId) { platformById(queryId, user.id); const { date } = await bodyOf(request); return json(response, await queryAndSave(queryId, date)); }
+    const queryRangeId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/query-range$/);
+    if (request.method === 'POST' && queryRangeId) {
+      platformById(queryRangeId, user.id);
+      const { startDate, endDate } = await bodyOf(request);
+      if (!startDate || !endDate) throw new Error('请选择历史开始日期和结束日期');
+      return json(response, await queryAndSaveRange(queryRangeId, startDate, endDate));
+    }
+    const historyId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/performances$/);
+    if (request.method === 'GET' && historyId) { platformById(historyId, user.id); return json(response, db.prepare('SELECT * FROM performances WHERE platform_id = ? ORDER BY business_date DESC LIMIT 90').all(historyId)); }
+    const pushPlatformId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/push$/);
+    if (request.method === 'POST' && pushPlatformId) {
+      const { date, refresh } = await bodyOf(request); const queryDate = date || beijingToday(); const platform = platformById(pushPlatformId, user.id); const record = await performanceForPush(platform, queryDate, { refresh: refresh === undefined ? true : Boolean(refresh) });
+      await pushDingTalk(user.id, queryDate, [performancePushRow(platform, record)]);
+      return response.writeHead(204).end();
+    }
+    const pushShopId = idFrom(pathname, /^\/api\/shops\/(\d+)\/push$/);
+    if (request.method === 'POST' && pushShopId) {
+      const { date, refresh } = await bodyOf(request); const queryDate = date || beijingToday(); const shop = db.prepare('SELECT * FROM shops WHERE id = ? AND user_id = ?').get(pushShopId, user.id); if (!shop) throw new Error('店铺不存在');
+      const items = db.prepare('SELECT * FROM platforms WHERE shop_id = ? AND enabled = 1').all(pushShopId);
+      const rows = await Promise.all(items.map(async (item) => performancePushRow({ ...item, shop_name: shop.name }, await performanceForPush(item, queryDate, { refresh: refresh === undefined ? true : Boolean(refresh) }))));
+      await pushDingTalk(user.id, queryDate, rows); return response.writeHead(204).end();
+    }
+    if (request.method === 'POST' && pathname === '/api/push/shops') {
+      const { date, shopIds, refresh } = await bodyOf(request); const queryDate = date || beijingToday(); if (!Array.isArray(shopIds) || shopIds.length === 0) throw new Error('请选择至少一个店铺');
+      const rows = [];
+      for (const shopId of shopIds) {
+        const shop = db.prepare('SELECT * FROM shops WHERE id = ? AND user_id = ?').get(shopId, user.id); if (!shop) continue;
+        const items = db.prepare('SELECT * FROM platforms WHERE shop_id = ? AND enabled = 1').all(shop.id);
+        const platformRows = await Promise.all(items.map(async (item) => performancePushRow({ ...item, shop_name: shop.name }, await performanceForPush(item, queryDate, { refresh: refresh === undefined ? true : Boolean(refresh) }))));
+        rows.push(...platformRows);
+      }
+      if (!rows.length) throw new Error('未找到可推送的平台店铺');
+      await pushDingTalk(user.id, queryDate, rows); return response.writeHead(204).end();
+    }
+    const jobId = idFrom(pathname, /^\/api\/jobs\/(\d+)$/);
+    if (request.method === 'GET' && jobId) {
+      const job = db.prepare(`SELECT id, job_type, business_date, status, success_count, failure_count, error_message, started_at, finished_at
+        FROM sync_jobs WHERE id = ? AND user_id = ?`).get(jobId, user.id);
+      if (!job) { const error = new Error('任务不存在'); error.status = 404; throw error; }
+      return json(response, job);
+    }
+    if (request.method === 'POST' && jobId) {
+      const result = await retryScheduledJob(user, jobId);
+      return json(response, { status: result.failures.length ? 'partial' : 'success', successCount: result.rows.length, failureCount: result.failures.length });
+    }
+    if (request.method === 'POST' && pathname === '/api/settings/dingtalk') {
+      const { token, secret, webhook } = await bodyOf(request);
+      let webhookToken;
+      try { webhookToken = webhook ? new URL(webhook).searchParams.get('access_token') : undefined; } catch { throw new Error('Webhook 地址格式不正确'); }
+      const current = dingTalkConfig(user.id);
+      const value = String(token || '').trim() || webhookToken || current.token;
+      if (!value || !/^[A-Za-z0-9_-]{20,}$/.test(value)) throw new Error('请输入有效的钉钉机器人 Token');
+      const signingSecret = String(secret || '').trim();
+      if (signingSecret && !/^SEC[A-Za-z0-9_-]{20,}$/.test(signingSecret)) throw new Error('钉钉加签密钥必须以 SEC 开头');
+      db.prepare(`UPDATE user_settings SET dingtalk_token = ?, dingtalk_secret = COALESCE(?, dingtalk_secret), updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`)
+        .run(encrypt(value), signingSecret ? encrypt(signingSecret) : null, user.id);
+      return json(response, dingTalkStatus(user.id));
+    }
+    if (request.method === 'POST' && pathname === '/api/settings/dingtalk/test') {
+      await pushDingTalk(user.id, '业绩统计服务测试通知', []);
+      return response.writeHead(204).end();
+    }
+    if (request.method === 'PATCH' && pathname === '/api/settings') {
+      const { syncEnabled, pushEnabled, syncTime, pushTime, pushTimes } = await bodyOf(request);
+      const validTime = (value) => /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+      if (syncTime !== undefined && !validTime(syncTime)) throw new Error('同步时间格式必须为 HH:MM');
+      if (pushTime !== undefined && !validTime(pushTime)) throw new Error('推送时间格式必须为 HH:MM');
+      const normalizedPushTimes = pushTimes === undefined ? undefined : (Array.isArray(pushTimes) ? pushTimes.map((time) => String(time).trim()).filter(Boolean) : []);
+      if (normalizedPushTimes !== undefined && (normalizedPushTimes.length !== 2 || normalizedPushTimes.some((time) => !validTime(time)) || new Set(normalizedPushTimes).size !== 2)) throw new Error('推送时间必须设置两个不同的 HH:MM 时刻');
+      const primaryPushTime = normalizedPushTimes?.[0] || pushTime || null;
+      const pushTimesValue = normalizedPushTimes?.join(',') || null;
+      db.prepare(`UPDATE user_settings SET sync_enabled = COALESCE(?, sync_enabled), push_enabled = COALESCE(?, push_enabled),
+        sync_time = COALESCE(?, sync_time), push_time = COALESCE(?, push_time), push_times = COALESCE(?, push_times), updated_at = CURRENT_TIMESTAMP WHERE user_id = ?`)
+        .run(syncEnabled === undefined ? null : Number(Boolean(syncEnabled)), pushEnabled === undefined ? null : Number(Boolean(pushEnabled)), syncTime || null, primaryPushTime, pushTimesValue, user.id);
+      return json(response, publicUserSettings(user.id));
+    }
+    if (request.method === 'GET') return serveStatic(pathname, response);
+    response.writeHead(405).end();
+  } catch (error) { json(response, { error: readableError(error) }, error.status || 400); }
+});
+
+server.on('upgrade', (request, socket, head) => {
+  try {
+    const url = new URL(request.url, `http://${request.headers.host}`);
+    if (url.pathname === '/vnc' || url.pathname.startsWith('/vnc/')) return proxyVncWebSocket(request, socket, head, url);
+    if (url.pathname === '/websockify') return proxyVncWebSocket(request, socket, head, url, '/websockify');
+    socket.destroy();
+  } catch { socket.destroy(); }
+});
+
+server.listen(port, '0.0.0.0', () => {
+  console.log(`店务通已启动：http://localhost:${port}`);
+  runScheduler(); setInterval(runScheduler, 30_000).unref();
+});

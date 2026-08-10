@@ -1,0 +1,14 @@
+{
+  "name": "dianwutong",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env server.mjs",
+    "dev": "node --env-file-if-exists=.env --watch server.mjs"
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.0.3",
+    "playwright": "^1.59.1"
+  }
+}

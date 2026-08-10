@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#f5f7f8" />
+    <title>店务通</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <main class="app-shell" hidden>
+      <header class="topbar">
+        <div><p class="eyebrow">多平台商家管理</p><h1>店务通</h1><p class="user-line">当前用户：<span id="current-user"></span> · <span id="network-status" class="network-status" role="status">正在检查网络</span> · <button id="logout" type="button" class="text-button">退出</button></p></div>
+        <div class="date-controls"><label class="date-field">查询日期<input id="date" type="date" /><small id="date-context">今日数据</small></label><div class="date-shortcuts"><button id="date-today" type="button">今天</button><button id="date-yesterday" type="button">昨天</button></div></div>
+      </header>
+
+      <nav class="view-tabs" aria-label="功能导航">
+        <button type="button" data-view="overview">概览</button>
+        <button type="button" data-view="shops">门店</button>
+        <button type="button" data-view="history">历史</button>
+        <button type="button" data-view="settings">设置</button>
+      </nav>
+      <section id="operation-report" class="operation-report" hidden aria-live="polite"><div><p class="eyebrow" id="operation-report-title">同步结果</p><p id="operation-report-message"></p><ul id="operation-report-details"></ul></div><button id="operation-report-close" class="text-button" type="button">关闭</button></section>
+
+      <section class="view-pane" data-view-pane="overview">
+        <div class="overview-total"><span>全部门店汇总 · <span id="overview-date"></span></span><strong id="overview-total">预计 --</strong><small id="overview-detail">等待同步</small><div id="overview-status" class="data-status"></div><button id="sync-missing" class="text-button" type="button" data-network-action hidden>同步未完成平台</button></div>
+        <section id="overview-shops" class="overview-shops" aria-label="门店业绩汇总"></section>
+        <section class="command-bar" aria-label="店铺汇总操作">
+          <span>全部门店汇总</span>
+          <div class="command-actions"><button class="outline-button" id="sync-all" data-network-action>同步全部门店</button><button class="dark-button" id="push-all" data-network-action>推送</button></div>
+        </section>
+      </section>
+
+      <section class="view-pane" data-view-pane="shops" hidden>
+        <section class="add-shop" aria-label="新建店铺">
+          <h2>门店</h2>
+          <form id="shop-form"><input id="shop-name" required maxlength="40" placeholder="例如：西湖店" /><button>添加</button></form>
+        </section>
+        <section class="command-bar" aria-label="已选门店汇总操作">
+          <span id="selection-summary">未选择门店</span>
+          <div class="command-actions"><button class="text-button" id="select-all-shops" type="button">全选</button><button class="outline-button" id="sync-selected" type="button" data-network-action>同步所选</button><button class="dark-button" id="push-selected" data-network-action>推送</button></div>
+        </section>
+        <section id="shop-list" class="shop-list" aria-live="polite"></section>
+      </section>
+
+      <section class="view-pane" data-view-pane="history" hidden>
+        <div class="page-heading"><p class="eyebrow">历史业绩</p><h2>按门店和平台查看</h2></div>
+        <section class="history-filters" aria-label="历史业绩筛选">
+          <label>门店<select id="history-shop"></select></label>
+          <label>平台<select id="history-platform"></select></label>
+          <label>开始日期<input id="history-start" type="date" /></label>
+          <label>结束日期<input id="history-end" type="date" /></label>
+          <div class="history-actions"><button class="outline-button" id="history-load" type="button">加载已保存记录</button><button class="dark-button" id="history-sync" type="button" data-network-action>同步选中范围</button></div>
+        </section>
+        <p id="history-summary" class="section-hint">选择门店和平台后加载历史记录。</p>
+        <section id="history-list" class="history-groups" aria-live="polite"></section>
+      </section>
+
+      <section class="view-pane settings" data-view-pane="settings" hidden aria-label="钉钉推送配置">
+        <div><p class="eyebrow">通知与调度</p><h2>钉钉机器人</h2><p id="dingtalk-status">正在读取配置</p></div>
+        <form id="dingtalk-form">
+          <label>Webhook Token<input id="webhook-token" type="password" autocomplete="off" placeholder="只填写 access_token" /></label>
+          <label>加签密钥（可选）<input id="webhook-secret" type="password" autocomplete="off" placeholder="SEC 开头的机器人密钥" /></label>
+          <button class="outline-button">保存配置</button>
+        </form>
+        <p class="config-note" id="dingtalk-config-note">已配置时不会展示敏感内容；留空保存不会覆盖已有配置。</p>
+        <button id="dingtalk-test" class="outline-button settings-test-button" type="button">发送测试通知</button>
+        <div class="page-heading schedule-heading"><p class="eyebrow">自动任务</p><h2>同步与推送</h2></div>
+        <form id="schedule-form" class="schedule-form">
+          <label class="switch-label"><input id="sync-enabled" type="checkbox" /> 自动同步</label>
+          <label>同步时间<input id="sync-time" type="time" required /></label>
+          <label class="switch-label"><input id="push-enabled" type="checkbox" /> 自动推送</label>
+          <label>推送时间 1<input id="push-time-1" type="time" required /></label>
+          <label>推送时间 2<input id="push-time-2" type="time" required /></label>
+          <button class="outline-button">保存定时设置</button>
+        </form>
+        <p id="schedule-status" class="config-note"></p>
+        <ul id="job-history" class="job-history" aria-label="最近自动任务"></ul>
+      </section>
+      <p class="notice" id="notice" role="status"></p>
+    </main>
+    <section id="remote-login" class="remote-login" hidden aria-label="远程登录窗口">
+      <div class="remote-login-panel">
+        <header class="remote-login-header"><div><strong id="remote-title">登录</strong><small id="remote-status">正在连接</small></div><div class="remote-login-controls"><button id="remote-reconnect" type="button">重连</button><button id="remote-fullscreen" type="button">全屏</button><button id="remote-close" type="button" aria-label="关闭">关闭</button></div></header>
+        <div class="remote-screen-wrap"><img id="remote-screen" alt="登录页面" /><iframe id="remote-vnc" title="远程浏览器" hidden></iframe></div>
+        <form id="remote-type-form" class="remote-type-form"><input id="remote-text" autocomplete="off" placeholder="输入账号、密码或验证码" /><button type="submit">输入</button></form>
+        <div id="remote-keys" class="remote-keys"><button type="button" data-remote-key="Tab">Tab</button><button type="button" data-remote-key="Backspace">删除</button><button type="button" data-remote-key="Enter">确认</button><button type="button" data-remote-key="Escape">返回</button></div>
+      </div>
+    </section>
+    <dialog id="confirm-dialog" class="confirm-dialog"><form method="dialog"><p class="eyebrow">请确认操作</p><h2 id="confirm-title">确认推送</h2><p id="confirm-message"></p><label id="confirm-refresh-option" class="confirm-refresh-option" hidden><input id="confirm-refresh" type="checkbox" /> 先刷新数据再推送</label><div class="dialog-actions"><button value="cancel" class="outline-button">取消</button><button value="confirm" class="dark-button" id="confirm-submit">确认</button></div></form></dialog>
+    <dialog id="job-dialog" class="job-dialog"><form method="dialog"><p class="eyebrow">自动任务详情</p><h2 id="job-dialog-title">任务</h2><p id="job-dialog-summary"></p><dl id="job-dialog-details"></dl><p id="job-dialog-error" class="job-dialog-error" hidden></p><div class="dialog-actions"><button value="close" class="outline-button">关闭</button></div></form></dialog>
+    <template id="empty-template"><div class="empty"><strong>还没有店铺</strong><p>新建店铺后添加淘宝闪购平台，即可开始登录和查询业绩。</p></div></template>
+    <script src="/app.js"></script>
+  </body>
+</html>
