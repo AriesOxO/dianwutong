@@ -1442,7 +1442,7 @@ function performanceSummaryLines(rows, prefix = '', includeAverage = false) {
   return lines;
 }
 
-function formatDingTalkContent(title, rows, failures = [], generatedAt = new Date()) {
+function formatDingTalkContent(title, rows, failures = []) {
   const shops = new Map();
   for (const row of rows) {
     const shopName = row.shopName || '未命名门店';
@@ -1471,10 +1471,6 @@ function formatDingTalkContent(title, rows, failures = [], generatedAt = new Dat
     ...shopSections,
     ...(shops.size > 1 ? ['', '---', '', '## 全部门店汇总', '', `> ${performanceSummaryLines(rows, '', true).join(' ｜ ')}`] : []),
     ...(failures.length ? ['', '---', '', '## 待处理', '', ...failures.map((item) => `- **${item.name}**：${item.error}`)] : []),
-    '',
-    '---',
-    '',
-    `> 生成时间：${new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false }).format(generatedAt)}`,
   ].join('\n');
   return content;
 }
