@@ -1451,21 +1451,30 @@ function formatDingTalkContent(title, rows, failures = [], generatedAt = new Dat
   }
   const shopSections = [...shops.entries()].flatMap(([shopName, platformRows]) => [
     '',
-    shopName,
-    `门店汇总：${performanceSummaryLines(platformRows).join('｜')}`,
+    `## ${shopName}`,
+    '',
+    '**门店汇总**',
+    `> ${performanceSummaryLines(platformRows).join(' ｜ ')}`,
     ...platformRows.flatMap((row) => [
-      `  ${row.platformName} · ${row.platformShopName}`,
-      `  预计收入：${numeric(row.expectedIncome) === undefined ? '暂未提供' : `¥${money(row.expectedIncome)}`}｜财务待结算：${numeric(row.pendingIncome) === undefined ? '暂未提供' : `¥${money(row.pendingIncome)}`}`,
-      `  有效订单：${numeric(row.recordCount) === undefined ? '暂未提供' : `${numeric(row.recordCount)} 单`}｜客单价：${numeric(row.averageOrderValue) === undefined ? '暂未提供' : `¥${money(row.averageOrderValue)}`}`,
+      '',
+      `### ${row.platformName} · ${row.platformShopName}`,
+      `- **预计收入**：${numeric(row.expectedIncome) === undefined ? '暂未提供' : `¥${money(row.expectedIncome)}`}`,
+      `- **财务待结算**：${numeric(row.pendingIncome) === undefined ? '暂未提供' : `¥${money(row.pendingIncome)}`}`,
+      `- **有效订单**：${numeric(row.recordCount) === undefined ? '暂未提供' : `${numeric(row.recordCount)} 单`}`,
+      `- **客单价**：${numeric(row.averageOrderValue) === undefined ? '暂未提供' : `¥${money(row.averageOrderValue)}`}`,
     ]),
   ]);
   const content = [
-    `【业绩日报】${title}`,
-    ...shopSections,
-    ...(shops.size > 1 ? ['', '全部门店汇总', ...performanceSummaryLines(rows, '', true)] : []),
-    ...(failures.length ? ['', '未同步成功', ...failures.map((item) => `- ${item.name}：${item.error}`)] : []),
+    '# 店务通 · 业绩日报',
     '',
-    `生成时间：${new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false }).format(generatedAt)}`,
+    `> ${title}`,
+    ...shopSections,
+    ...(shops.size > 1 ? ['', '---', '', '## 全部门店汇总', '', `> ${performanceSummaryLines(rows, '', true).join(' ｜ ')}`] : []),
+    ...(failures.length ? ['', '---', '', '## 待处理', '', ...failures.map((item) => `- **${item.name}**：${item.error}`)] : []),
+    '',
+    '---',
+    '',
+    `> 生成时间：${new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hour12: false }).format(generatedAt)}`,
   ].join('\n');
   return content;
 }
@@ -1475,10 +1484,31 @@ async function pushDingTalk(userId, title, rows, failures = []) {
   if (!token) throw new Error('请先配置钉钉 Webhook Token');
   const content = formatDingTalkContent(title, rows, failures);
   const response = await fetch(dingTalkWebhookUrl(token, secret), {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ msgtype: 'text', text: { content } }),
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ msgtype: 'markdown', markdown: { title: `店务通业绩日报 · ${title}`, text: content } }),
   });
   const result = await response.json();
   if (!response.ok || result.errcode !== 0) throw new Error(result.errmsg || '钉钉推送失败');
+}
+
+async function pushDingTalkByShop(userId, title, rows, failures = []) {
+  const groups = new Map();
+  const groupFor = (shopName) => {
+    const name = shopName || '未命名门店';
+    if (!groups.has(name)) groups.set(name, { rows: [], failures: [] });
+    return groups.get(name);
+  };
+  rows.forEach((row) => groupFor(row.shopName).rows.push(row));
+  failures.forEach((failure) => groupFor(failure.shopName).failures.push(failure));
+
+  const errors = [];
+  for (const [shopName, group] of groups) {
+    try {
+      await pushDingTalk(userId, `${shopName} · ${title}`, group.rows, group.failures);
+    } catch (error) {
+      errors.push(`${shopName}：${readableError(error)}`);
+    }
+  }
+  if (errors.length) throw new Error(`部分门店推送失败：${errors.join('；')}`);
 }
 
 async function performanceForPush(platform, date, { refresh = true } = {}) {
@@ -1542,7 +1572,7 @@ async function collectUserPerformances(userId, date, { forceQuery = false } = {}
         const session = sessions.get(platform.id);
         if (session) session.loginStatus = 'expired';
       }
-      failures.push({ name: label, error: message });
+      failures.push({ name: label, shopName: platform.shop_name, error: message });
     }
   }
   return { rows, failures };
@@ -1561,7 +1591,7 @@ function previousBeijingDay(date) {
 async function executeScheduledJob(user, jobType, businessDate, jobId) {
   try {
     const result = await collectUserPerformances(user.id, businessDate, { forceQuery: true });
-    if (jobType.startsWith('daily_push')) await pushDingTalk(user.id, businessDate, result.rows, result.failures);
+    if (jobType.startsWith('daily_push')) await pushDingTalkByShop(user.id, businessDate, result.rows, result.failures);
     db.prepare(`UPDATE sync_jobs SET status = ?, success_count = ?, failure_count = ?, error_message = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ?`)
       .run(result.failures.length ? 'partial' : 'success', result.rows.length, result.failures.length, result.failures.map((item) => `${item.name}: ${item.error}`).join('\n') || null, jobId);
     return result;
@@ -1786,7 +1816,7 @@ const server = createServer(async (request, response) => {
       const { date, refresh } = await bodyOf(request); const queryDate = date || beijingToday(); const shop = db.prepare('SELECT * FROM shops WHERE id = ? AND user_id = ?').get(pushShopId, user.id); if (!shop) throw new Error('店铺不存在');
       const items = db.prepare('SELECT * FROM platforms WHERE shop_id = ? AND enabled = 1').all(pushShopId);
       const rows = await Promise.all(items.map(async (item) => performancePushRow({ ...item, shop_name: shop.name }, await performanceForPush(item, queryDate, { refresh: refresh === undefined ? true : Boolean(refresh) }))));
-      await pushDingTalk(user.id, queryDate, rows); return response.writeHead(204).end();
+      await pushDingTalkByShop(user.id, queryDate, rows); return response.writeHead(204).end();
     }
     if (request.method === 'POST' && pathname === '/api/push/shops') {
       const { date, shopIds, refresh } = await bodyOf(request); const queryDate = date || beijingToday(); if (!Array.isArray(shopIds) || shopIds.length === 0) throw new Error('请选择至少一个店铺');
@@ -1798,7 +1828,7 @@ const server = createServer(async (request, response) => {
         rows.push(...platformRows);
       }
       if (!rows.length) throw new Error('未找到可推送的平台店铺');
-      await pushDingTalk(user.id, queryDate, rows); return response.writeHead(204).end();
+      await pushDingTalkByShop(user.id, queryDate, rows); return response.writeHead(204).end();
     }
     const jobId = idFrom(pathname, /^\/api\/jobs\/(\d+)$/);
     if (request.method === 'GET' && jobId) {
