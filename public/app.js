@@ -236,12 +236,14 @@ function openRemoteLogin(platform) {
 }
 
 function closeRemoteLogin() {
-  if (remoteLogin?.timer) clearInterval(remoteLogin.timer);
+  const active = remoteLogin;
+  if (active?.timer) clearInterval(active.timer);
   remoteLogin = undefined;
   $('#remote-login').hidden = true;
   $('#remote-login').classList.remove('vnc-mode');
   $('#remote-vnc').src = 'about:blank';
   document.body.classList.remove('remote-login-open');
+  if (active && !active.authorized) request(`/api/platforms/${active.platformId}/login`, { method: 'DELETE' }).catch(() => {});
 }
 
 function reconnectRemoteLogin() {
@@ -293,7 +295,7 @@ async function retryJob(trigger, job) {
 
 function allPlatforms() { return (model?.shops || []).flatMap((shop) => shop.platforms || []); }
 
-async function refreshAuthorizationStatuses(batchSize = 2) {
+async function refreshAuthorizationStatuses(batchSize = 1) {
   if (authorizationChecking || remoteLogin || !model || !navigator.onLine) return;
   authorizationChecking = true;
   try {
@@ -325,11 +327,11 @@ async function refreshAuthorizationStatuses(batchSize = 2) {
 function startAuthorizationMonitor() {
   clearInterval(authorizationMonitorTimer);
   authorizationMonitorCursor = 0;
-  // 登录态在同步和定时任务前都会校验；看板分批复核，避免多店铺同时唤起浏览器会话。
+  // 登录态在同步和定时任务前都会校验；看板以低频轮询复核，避免闲置浏览器长期占用资源。
   setTimeout(() => refreshAuthorizationStatuses(), 3_000);
   authorizationMonitorTimer = setInterval(() => {
     if (document.visibilityState === 'visible') refreshAuthorizationStatuses();
-  }, 30_000);
+  }, 60_000);
 }
 
 function checkedShopIds() { return [...selectedShopIds]; }

@@ -201,6 +201,7 @@ ensureInitialUser();
 let browser;
 const sessions = new Map();
 const platformLocks = new Map();
+let browserOperationTail = Promise.resolve();
 const execFileAsync = promisify(execFile);
 
 const sessionCookieName = 'shop_session';
@@ -256,12 +257,21 @@ function browserOptions() {
   };
 }
 
+function withBrowserOperation(task) {
+  const previous = browserOperationTail;
+  let release;
+  browserOperationTail = new Promise((resolve) => { release = resolve; });
+  return previous.catch(() => {}).then(task).finally(release);
+}
+
 async function ensureBrowser() {
   if (browser?.isConnected()) return browser;
   browser = await chromium.launch(browserOptions());
   browser.on('disconnected', () => {
     browser = undefined;
-    sessions.clear();
+    for (const [platformId, session] of sessions) {
+      if (!session.external) sessions.delete(platformId);
+    }
   });
   return browser;
 }
@@ -387,22 +397,37 @@ async function saveStorageState(platformId, context) {
 async function connectMeituanBrowser(platformId) {
   const debugPort = meituanDebugPortBase + platformId;
   const profile = `/tmp/merchant-performance-meituan-${platformId}-${process.pid}`;
+  let existingConnectionError;
   try {
     const existing = await fetch(`http://127.0.0.1:${debugPort}/json/version`);
-    if (existing.ok) return chromium.connectOverCDP(`http://127.0.0.1:${debugPort}`);
+    if (existing.ok) {
+      try {
+        return await chromium.connectOverCDP(`http://127.0.0.1:${debugPort}`);
+      } catch (error) {
+        existingConnectionError = error;
+      }
+    }
   } catch {
     // 尚未启动独立浏览器。
   }
+  if (existingConnectionError) throw new Error(`美团浏览器调试连接失败：${existingConnectionError.message}`);
   const executablePath = process.env.BROWSER_EXECUTABLE || (existsSync(macEdge) ? macEdge : chromium.executablePath());
   // 独立 Chromium 不带 Playwright 自动化标识，适合美团的真实交互登录。
   const child = spawn(executablePath, [
     `--remote-debugging-port=${debugPort}`, `--user-data-dir=${profile}`,
+    '--remote-debugging-address=127.0.0.1', '--remote-allow-origins=*', '--disable-dev-shm-usage', '--renderer-process-limit=4',
     '--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check',
     '--lang=zh-CN', '--no-sandbox', '--enable-webgl', '--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-gpu-sandbox',
     ...(process.env.REMOTE_DESKTOP === 'true' ? [] : ['--window-position=-32000,-32000']), `--window-size=${remoteBrowserWidth},${remoteBrowserHeight}`, meituanLoginUrl,
   ], { detached: true, stdio: 'ignore' });
+  let launchError;
+  let exitDescription;
+  let lastConnectionError;
+  child.once('error', (error) => { launchError = error; });
+  child.once('exit', (code, signal) => { exitDescription = signal ? `被 ${signal} 终止` : `退出码 ${code}`; });
   child.unref();
-  for (let attempt = 0; attempt < 30; attempt += 1) {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    if (launchError || exitDescription) break;
     await new Promise((resolve) => setTimeout(resolve, 500));
     try {
       const response = await fetch(`http://127.0.0.1:${debugPort}/json/version`);
@@ -411,11 +436,14 @@ async function connectMeituanBrowser(platformId) {
         if (connected.contexts().length) return connected;
         await connected.close();
       }
-    } catch {
-      // Edge 正在启动。
+    } catch (error) {
+      // 浏览器正在启动，或 DevTools WebSocket 尚未就绪。
+      lastConnectionError = error;
     }
   }
-  throw new Error('美团 Edge 浏览器启动失败');
+  try { process.kill(-child.pid, 'SIGTERM'); } catch { /* 浏览器可能已自行退出。 */ }
+  const detail = exitDescription || launchError?.message || lastConnectionError?.message;
+  throw new Error(`美团浏览器启动失败${detail ? `：${detail}` : ''}`);
 }
 
 async function applyMeituanDesktopIdentity(context, page) {
@@ -454,6 +482,40 @@ async function sessionFor(platformId) {
   return session;
 }
 
+async function closePlatformSession(platformId, { persist = true } = {}) {
+  const session = sessions.get(platformId);
+  if (!session) return;
+  sessions.delete(platformId);
+  if (session.loginTimeout) clearTimeout(session.loginTimeout);
+  if (persist && session.context && !session.page?.isClosed()) {
+    await saveStorageState(platformId, session.context).catch(() => {});
+  }
+  if (session.external) {
+    try {
+      const cdp = await session.context.newCDPSession(session.page);
+      await cdp.send('Browser.close');
+      await cdp.detach();
+    } catch {
+      await session.context.close().catch(() => {});
+    }
+    await session.browser?.close().catch(() => {});
+    return;
+  }
+  await session.context.close().catch(() => {});
+  if (![...sessions.values()].some((item) => !item.external) && browser?.isConnected()) {
+    await browser.close().catch(() => {});
+  }
+}
+
+async function withTransientPlatformSession(platformId, task) {
+  if (sessions.get(platformId)?.keepAlive) return task();
+  try {
+    return await task();
+  } finally {
+    if (!sessions.get(platformId)?.keepAlive) await closePlatformSession(platformId);
+  }
+}
+
 async function hideBrowserWindow(page) {
   try {
     const cdp = await page.context().newCDPSession(page);
@@ -488,16 +550,17 @@ function withPlatformLock(platformId, task) {
 }
 
 async function openLogin(platformId) {
-  return withPlatformLock(platformId, async () => {
+  return withBrowserOperation(() => withPlatformLock(platformId, async () => {
     const platform = platformById(platformId);
     const session = await sessionFor(platformId);
+    session.keepAlive = true;
     const target = platform.type === 'meituan_waimai' ? meituanLoginUrl : platform.type === 'jd_dada' ? jdHomeUrl : loginUrl;
     // noVNC 共享同一个 X 桌面，切换平台时必须将目标页面置前，避免显示上一个平台的窗口。
     await session.page.bringToFront();
     await session.page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     await session.page.bringToFront();
     if (process.env.REMOTE_DESKTOP !== 'true') await hideBrowserWindow(session.page);
-  });
+  }));
 }
 
 async function remoteLoginState(platformId) {
@@ -1297,23 +1360,23 @@ function readableError(error) {
 }
 
 async function queryAndSave(platformId, date) {
-  return withPlatformLock(platformId, async () => {
+  return withBrowserOperation(() => withPlatformLock(platformId, () => withTransientPlatformSession(platformId, async () => {
     const platform = platformById(platformId);
     const performance = await adapters[platform.type].query(platform, date);
     savePerformance(platformId, performance);
     return performance;
-  });
+  })));
 }
 
 async function queryAndSaveRange(platformId, startDate, endDate) {
-  return withPlatformLock(platformId, async () => {
+  return withBrowserOperation(() => withPlatformLock(platformId, () => withTransientPlatformSession(platformId, async () => {
     const dates = dateSequence(startDate, endDate);
     const platform = platformById(platformId);
     const performances = await adapters[platform.type].queryRange(platform, startDate, endDate);
     const transaction = db.transaction((items) => items.forEach((item) => savePerformance(platformId, item)));
     transaction(performances);
     return { startDate, endDate, savedCount: performances.length, skippedCount: dates.length - performances.length };
-  });
+  })));
 }
 
 function storedPerformance(platformId, date) {
@@ -1534,19 +1597,15 @@ function performancePushRow(platform, record) {
 }
 
 async function checkPlatformAuthorization(platformId) {
-  return withPlatformLock(platformId, async () => {
+  return withBrowserOperation(() => withPlatformLock(platformId, () => withTransientPlatformSession(platformId, async () => {
     const platform = platformById(platformId);
     try {
       const authorization = await captureAuthorization(platform.id);
-      const session = sessions.get(platform.id);
-      if (session) session.loginStatus = 'ok';
       return { ok: true, platform, cookieCount: authorization.cookieCount, checkedAt: new Date().toISOString() };
     } catch (error) {
-      const session = sessions.get(platform.id);
-      if (session) session.loginStatus = 'expired';
       return { ok: false, platform, error: readableError(error), checkedAt: new Date().toISOString() };
     }
-  });
+  })));
 }
 
 function userPlatforms(userId) {
@@ -1770,14 +1829,14 @@ const server = createServer(async (request, response) => {
     if (request.method === 'DELETE' && platformId) {
       platformById(platformId, user.id);
       await withPlatformLock(platformId, async () => {
-        await sessions.get(platformId)?.context.close();
-        sessions.delete(platformId);
+        await closePlatformSession(platformId, { persist: false });
         db.prepare('DELETE FROM platforms WHERE id = ?').run(platformId);
       });
       return response.writeHead(204).end();
     }
     const loginId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/login$/);
     if (request.method === 'POST' && loginId) { platformById(loginId, user.id); await openLogin(loginId); return response.writeHead(204).end(); }
+    if (request.method === 'DELETE' && loginId) { platformById(loginId, user.id); await withPlatformLock(loginId, () => closePlatformSession(loginId)); return response.writeHead(204).end(); }
     const loginStateId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/login\/state$/);
     if (request.method === 'GET' && loginStateId) { platformById(loginStateId, user.id); return json(response, await remoteLoginState(loginStateId)); }
     const loginActionId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/login\/action$/);
@@ -1786,6 +1845,7 @@ const server = createServer(async (request, response) => {
     if (request.method === 'POST' && authId) {
       platformById(authId, user.id);
       const auth = await withPlatformLock(authId, () => captureAuthorization(authId));
+      await withPlatformLock(authId, () => closePlatformSession(authId));
       return json(response, { authorized: true, cookieCount: auth.cookieCount, capturedAt: auth.capturedAt });
     }
     const healthId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/login\/check$/);
@@ -1811,7 +1871,8 @@ const server = createServer(async (request, response) => {
     if (request.method === 'POST' && pushShopId) {
       const { date, refresh } = await bodyOf(request); const queryDate = date || beijingToday(); const shop = db.prepare('SELECT * FROM shops WHERE id = ? AND user_id = ?').get(pushShopId, user.id); if (!shop) throw new Error('店铺不存在');
       const items = db.prepare('SELECT * FROM platforms WHERE shop_id = ? AND enabled = 1').all(pushShopId);
-      const rows = await Promise.all(items.map(async (item) => performancePushRow({ ...item, shop_name: shop.name }, await performanceForPush(item, queryDate, { refresh: refresh === undefined ? true : Boolean(refresh) }))));
+      const rows = [];
+      for (const item of items) rows.push(performancePushRow({ ...item, shop_name: shop.name }, await performanceForPush(item, queryDate, { refresh: refresh === undefined ? true : Boolean(refresh) })));
       await pushDingTalkByShop(user.id, queryDate, rows); return response.writeHead(204).end();
     }
     if (request.method === 'POST' && pathname === '/api/push/shops') {
@@ -1820,8 +1881,7 @@ const server = createServer(async (request, response) => {
       for (const shopId of shopIds) {
         const shop = db.prepare('SELECT * FROM shops WHERE id = ? AND user_id = ?').get(shopId, user.id); if (!shop) continue;
         const items = db.prepare('SELECT * FROM platforms WHERE shop_id = ? AND enabled = 1').all(shop.id);
-        const platformRows = await Promise.all(items.map(async (item) => performancePushRow({ ...item, shop_name: shop.name }, await performanceForPush(item, queryDate, { refresh: refresh === undefined ? true : Boolean(refresh) }))));
-        rows.push(...platformRows);
+        for (const item of items) rows.push(performancePushRow({ ...item, shop_name: shop.name }, await performanceForPush(item, queryDate, { refresh: refresh === undefined ? true : Boolean(refresh) })));
       }
       if (!rows.length) throw new Error('未找到可推送的平台店铺');
       await pushDingTalkByShop(user.id, queryDate, rows); return response.writeHead(204).end();
