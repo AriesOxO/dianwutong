@@ -14,6 +14,7 @@ let expandedShopIds = new Set();
 let platformErrors = new Map();
 let historyShopFilter = 'all';
 let historyPlatformFilter = 'all';
+let historySort = { key: 'business_date', direction: 'desc' };
 let lastOperation;
 let online = navigator.onLine;
 let dashboardLoadSequence = 0;
@@ -446,29 +447,115 @@ function renderOverview() {
   });
 }
 
+function historyValue(record, key) {
+  if (key === 'business_date' || key === 'queried_at') return record[key] || '';
+  if (record[key] === undefined || record[key] === null || record[key] === '') return Number.NEGATIVE_INFINITY;
+  const value = Number(record[key]);
+  return Number.isFinite(value) ? value : Number.NEGATIVE_INFINITY;
+}
+
+function sortedHistory(records) {
+  return [...records].sort((left, right) => {
+    const leftValue = historyValue(left, historySort.key);
+    const rightValue = historyValue(right, historySort.key);
+    if (leftValue === rightValue) return 0;
+    const order = leftValue > rightValue ? 1 : -1;
+    return historySort.direction === 'asc' ? order : -order;
+  });
+}
+
+function historyMetric(value, { currency = true } = {}) {
+  if (value === undefined || value === null || value === '') return '—';
+  return currency ? `¥${Number(value).toFixed(2)}` : `${Number(value)} 单`;
+}
+
+function historySummary(records, platformCount) {
+  const expected = records.filter((record) => record.expected_income !== null && record.expected_income !== undefined);
+  const pending = records.filter((record) => record.pending_income !== null && record.pending_income !== undefined);
+  const orders = records.filter((record) => record.order_count_available !== 0 && record.record_count !== null && record.record_count !== undefined);
+  const expectedTotal = expected.reduce((sum, record) => sum + Number(record.expected_income), 0);
+  const pendingTotal = pending.reduce((sum, record) => sum + Number(record.pending_income), 0);
+  const orderTotal = orders.reduce((sum, record) => sum + Number(record.record_count), 0);
+  const average = expected.length && orderTotal ? `¥${(expectedTotal / orderTotal).toFixed(2)}` : '—';
+  return `已加载 ${platformCount} 个平台，共 ${records.length} 条记录。区间汇总：预计收入 ${expected.length ? `¥${expectedTotal.toFixed(2)}` : '—'} ｜ 财务待结算 ${pending.length ? `¥${pendingTotal.toFixed(2)}` : '—'} ｜ 有效订单 ${orders.length ? `${orderTotal} 单` : '—'} ｜ 客单价 ${average}`;
+}
+
+function historyCell(label, value, className = '') {
+  const cell = document.createElement('td');
+  cell.dataset.label = label;
+  if (className) cell.className = className;
+  cell.append(text(document.createElement('span'), value));
+  return cell;
+}
+
+function historySource(record) {
+  try { return JSON.parse(record.payload_json || '{}').metricSource || '平台接口'; }
+  catch { return '平台接口'; }
+}
+
+function historySortLabel(key, label) {
+  if (historySort.key !== key) return label;
+  return `${label} ${historySort.direction === 'asc' ? '↑' : '↓'}`;
+}
+
+function historyTable(records) {
+  const columns = [
+    ['business_date', '日期'], ['expected_income', '预计收入'], ['pending_income', '财务待结算'],
+    ['record_count', '有效订单'], ['average_order_value', '客单价'], ['queried_at', '最近同步'],
+  ];
+  const wrap = document.createElement('div'); wrap.className = 'history-table-wrap';
+  const table = document.createElement('table'); table.className = 'history-table';
+  const head = document.createElement('thead'); const headRow = document.createElement('tr');
+  columns.forEach(([key, label]) => {
+    const cell = document.createElement('th'); const sort = button(historySortLabel(key, label), 'history-sort');
+    sort.type = 'button'; sort.setAttribute('aria-label', `按${label}排序`);
+    sort.addEventListener('click', () => {
+      historySort = { key, direction: historySort.key === key && historySort.direction === 'desc' ? 'asc' : 'desc' };
+      renderHistory();
+    });
+    cell.append(sort); headRow.append(cell);
+  });
+  head.append(headRow); table.append(head);
+  const body = document.createElement('tbody');
+  sortedHistory(records).forEach((record) => {
+    const row = document.createElement('tr'); row.className = 'history-data-row'; row.tabIndex = 0;
+    row.setAttribute('aria-expanded', 'false');
+    row.append(
+      historyCell('日期', formatDateLabel(record.business_date), 'history-date'),
+      historyCell('预计收入', historyMetric(record.expected_income), 'history-expected'),
+      historyCell('财务待结算', historyMetric(record.pending_income), 'history-pending'),
+      historyCell('有效订单', record.order_count_available === 0 ? '—' : historyMetric(record.record_count, { currency: false }), 'history-orders'),
+      historyCell('客单价', historyMetric(record.average_order_value), 'history-average'),
+      historyCell('最近同步', formatDateTime(record.queried_at), 'history-queried'),
+    );
+    const detail = document.createElement('tr'); detail.className = 'history-detail-row'; detail.hidden = true;
+    const detailCell = document.createElement('td'); detailCell.colSpan = columns.length;
+    detailCell.textContent = `数据来源：${historySource(record)} · 最近同步：${formatDateTime(record.queried_at)}`;
+    detail.append(detailCell);
+    const toggle = () => { const open = detail.hidden; detail.hidden = !open; row.setAttribute('aria-expanded', String(open)); };
+    row.addEventListener('click', toggle);
+    row.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle(); } });
+    body.append(row, detail);
+  });
+  table.append(body); wrap.append(table); return wrap;
+}
+
 function renderHistory() {
   const list = $('#history-list'); list.replaceChildren();
   const platformIndex = new Map((model.shops || []).flatMap((shop) => shop.platforms.map((platform) => [platform.id, { shop, platform }])));
   const targetIds = selectedHistoryPlatforms().map((platform) => platform.id);
   const startDate = $('#history-start').value; const endDate = $('#history-end').value;
   const filtered = new Map([...histories.entries()].map(([platformId, records]) => [platformId, records.filter((record) => (!startDate || record.business_date >= startDate) && (!endDate || record.business_date <= endDate))]));
-  const recordsCount = [...filtered.entries()].filter(([platformId]) => targetIds.includes(platformId)).reduce((sum, [, records]) => sum + records.length, 0);
-  $('#history-summary').textContent = histories.size ? `已加载 ${targetIds.length} 个平台，共 ${recordsCount} 条记录。` : '选择门店和平台后加载已保存记录。';
+  const visibleRecords = [...filtered.entries()].filter(([platformId]) => targetIds.includes(platformId)).flatMap(([, records]) => records);
+  $('#history-summary').textContent = histories.size ? historySummary(visibleRecords, targetIds.length) : '选择门店和平台后加载已保存记录。';
   if (!histories.size) { list.append(text(document.createElement('p'), '暂无已加载的历史记录')); return; }
   filtered.forEach((records, platformId) => {
-    const item = platformIndex.get(platformId); if (!item) return;
-    if (!targetIds.includes(platformId)) return;
+    const item = platformIndex.get(platformId); if (!item || !targetIds.includes(platformId)) return;
     const group = document.createElement('section'); group.className = 'history-group';
     group.append(text(document.createElement('h3'), `${item.shop.name} · ${item.platform.name}`));
-    const entries = document.createElement('ul'); entries.className = 'history';
-    records.forEach((record) => {
-      const entry = document.createElement('li');
-      const summary = document.createElement('span'); summary.textContent = record.business_date;
-      const values = document.createElement('span'); values.className = 'history-metrics';
-      values.textContent = `预计 ${metricMoney(record.expected_income)} · 待结算 ${metricMoney(record.pending_income)}${['taobao_flash', 'meituan_waimai', 'jd_dada'].includes(item.platform.type) ? '' : ` · 实际 ${metricMoney(record.actual_income, '待结算')}`}`;
-      entry.append(summary, values); entries.append(entry);
-    });
-    group.append(entries); list.append(group);
+    if (records.length) group.append(historyTable(records));
+    else group.append(text(Object.assign(document.createElement('p'), { className: 'section-hint' }), '该日期范围暂无已保存记录。'));
+    list.append(group);
   });
 }
 
