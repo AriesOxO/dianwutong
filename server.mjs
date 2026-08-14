@@ -264,6 +264,18 @@ function withBrowserOperation(task) {
   return previous.catch(() => {}).then(task).finally(release);
 }
 
+function waitForJsonResponse(page, predicate, options) {
+  // 页面跳转或浏览器被关闭时，Playwright 可能无法再读取已匹配响应的 body。
+  // 始终将该错误转换为结果，避免在调用方开始 await 前触发未处理拒绝并退出 Node 进程。
+  return page.waitForResponse(predicate, options).then(async (response) => {
+    try {
+      return { status: response.status(), payload: await response.json(), url: response.url() };
+    } catch (error) {
+      return { error };
+    }
+  }, (error) => ({ error }));
+}
+
 async function ensureBrowser() {
   if (browser?.isConnected()) return browser;
   browser = await chromium.launch(browserOptions());
@@ -827,13 +839,16 @@ async function queryTaobaoDashboardMetrics(platform) {
   const currentPlatform = platformById(platform.id);
   if (!/^\d{6,}$/.test(String(currentPlatform.merchant_shop_id))) throw new Error('尚未自动识别淘宝闪购店铺 ID，请重新读取授权');
   session.taobaoDashboardResponse = undefined;
-  const responsePromise = session.page.waitForResponse(
+  const responsePromise = waitForJsonResponse(session.page,
     (response) => new URL(response.url()).pathname === '/api/naposOverview/queryOverviewRealTimeData',
     { timeout: 35_000 },
-  ).then(async (response) => ({ status: response.status(), payload: await response.json(), url: response.url() }));
+  );
   await session.page.goto(taobaoDashboardUrl(currentPlatform.merchant_shop_id), { waitUntil: 'domcontentloaded', timeout: 45_000 });
   let dashboard;
-  try { dashboard = await responsePromise; }
+  try {
+    dashboard = await responsePromise;
+    if (dashboard.error) throw dashboard.error;
+  }
   catch {
     if (session.page.url().includes('/login')) throw new Error('淘宝闪购登录态已失效，请重新登录');
     throw new Error('未获取到淘宝闪购商家首页经营概况，请稍后重试');
@@ -1233,10 +1248,15 @@ function meituanHistoricalPerformance(range, settlement) {
 
 async function meituanBusinessOverview(session) {
   session.meituanBusinessResponse = undefined;
-  const responsePromise = session.page.waitForResponse((response) => new URL(response.url()).pathname === '/v2/index/r/businessOverview', { timeout: 35_000 })
-    .then(async (response) => ({ status: response.status(), payload: await response.json() }));
+  const responsePromise = waitForJsonResponse(
+    session.page,
+    (response) => new URL(response.url()).pathname === '/v2/index/r/businessOverview',
+    { timeout: 35_000 },
+  );
   await session.page.goto(meituanHomeUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
-  try { return await responsePromise; } catch { throw new Error('未获取到美团商家首页经营概况'); }
+  const overview = await responsePromise;
+  if (overview.error) throw new Error('未获取到美团商家首页经营概况');
+  return overview;
 }
 
 async function meituanReconciliationPageUrl(session, auth) {
@@ -1273,10 +1293,10 @@ async function meituanSettleBillData(session, auth) {
   session.meituanSettleListResponse = undefined;
   session.meituanSettleListRequest = undefined;
   const financeUrl = await meituanReconciliationPageUrl(session, auth);
-  const responsePromise = session.page.waitForResponse(
+  const responsePromise = waitForJsonResponse(session.page,
     (response) => new URL(response.url()).pathname === meituanSettleListPath,
     { timeout: 60_000 },
-  ).then(async (response) => ({ status: response.status(), payload: await response.json() }));
+  );
   let settlement;
   try {
     await session.page.goto(financeUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
@@ -1284,6 +1304,7 @@ async function meituanSettleBillData(session, auth) {
       responsePromise,
       session.page.waitForTimeout(50_000).then(() => undefined),
     ]);
+    if (settlement?.error) settlement = undefined;
   } catch {
     // 页面导航或响应读取失败时，尝试复用已捕获的动态签名请求。
   }
