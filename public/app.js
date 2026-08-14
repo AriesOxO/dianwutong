@@ -145,7 +145,19 @@ function showApp(user) {
   loggedInUser = user;
   $('.app-shell').hidden = false;
   $('#current-user').textContent = user.username;
+  loadVersionInformation().catch(() => { $('#app-version').textContent = '版本信息暂不可用'; });
   setView(location.hash.slice(1) || 'overview', false);
+}
+
+async function loadVersionInformation() {
+  const information = await request('/api/version');
+  $('#app-version').textContent = `当前版本 v${information.version}`;
+  const history = $('#version-history'); history.replaceChildren();
+  for (const release of information.releases.slice(0, 3)) {
+    const item = document.createElement('li');
+    item.append(text(document.createElement('strong'), `v${release.version}`), text(document.createElement('span'), `${release.date} · ${release.summary}`));
+    history.append(item);
+  }
 }
 
 function setView(view, updateHash = true) {

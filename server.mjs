@@ -34,6 +34,10 @@ const platformTypes = { taobao_flash: { name: '淘宝闪购' }, meituan_waimai: 
 const remoteBrowserWidth = Number(process.env.REMOTE_BROWSER_WIDTH || 1280);
 const remoteBrowserHeight = Number(process.env.REMOTE_BROWSER_HEIGHT || (process.env.REMOTE_DESKTOP === 'true' ? 1400 : 900));
 
+const packageMetadata = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'));
+const versionHistory = JSON.parse(await readFile(new URL('./version.json', import.meta.url), 'utf8'));
+const appVersion = packageMetadata.version;
+
 const dataDirectory = new URL('./data/', import.meta.url);
 const settingsKeyFile = new URL('./data/.settings-key', import.meta.url);
 await mkdir(dataDirectory, { recursive: true });
@@ -1810,6 +1814,9 @@ const server = createServer(async (request, response) => {
     }
     if (request.method === 'POST' && pathname === '/api/auth/logout') {
       expireSession(request); setSessionCookie(response, '', 0); return response.writeHead(204).end();
+    }
+    if (request.method === 'GET' && pathname === '/api/version') {
+      return json(response, { version: appVersion, releases: versionHistory.releases || [] });
     }
     const user = pathname.startsWith('/api/') ? requireUser(request) : undefined;
     if (request.method === 'GET' && pathname === '/api/dashboard') {

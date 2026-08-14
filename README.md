@@ -57,6 +57,13 @@ docker compose up -d --build
 - 登录 Cookie 与站点存储状态按平台使用 AES-256-GCM 加密保存至 SQLite，服务重启后会自动恢复；授权过期或平台风控时仍需重新登录。
 - 页面填写的钉钉 Token 和可选的 `SEC` 加签密钥都会加密后按用户保存到 SQLite；服务会自动把 `timestamp` 和 HMAC-SHA256 签名追加到调用地址。加密密钥保存在本机未跟踪的 `data/.settings-key`。生产环境建议设置 `APP_ENCRYPTION_KEY`，并使用 `DINGTALK_WEBHOOK_TOKEN`、`DINGTALK_WEBHOOK_SECRET` 环境变量覆盖页面配置。
 
+## 版本管理
+
+- 当前应用版本以 `package.json` 的 `version` 为准，登录后的“设置”页会显示当前版本和最近变更。
+- `version.json` 保存用于应用展示的版本历史；`CHANGELOG.md` 保存完整变更记录。
+- 每次发布必须同步更新以上三个文件，并创建与版本号一致的 Git 标签，例如 `v0.2.0`。
+- 需要回溯时，先备份 `data/`，再基于对应标签重新构建镜像；授权和 SQLite 数据都位于 `data/`，不会随代码标签回退而自动丢失。
+
 ## 扩展平台
 
 新增平台时，在 `server.mjs` 的 `platformTypes` 和 `adapters` 中注册平台类型及查询函数即可。店铺、历史业绩和汇总推送模型无需调整。美团适配器在财务 iframe 内请求 `incomeList`，以读取“本月每日收入趋势”；京东适配器在财务页面内触发官方月度账单请求，以保留动态 `h5st` 签名。
