@@ -13,6 +13,7 @@ COPY . ./
 RUN chmod +x /app/docker/start-vnc.sh && mkdir -p /app/data /var/log/supervisor
 
 ENV NODE_ENV=production \
+  TZ=Asia/Shanghai \
   DISPLAY=:99 \
   REMOTE_DESKTOP=true \
   PORT=3000

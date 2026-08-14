@@ -31,6 +31,7 @@ const jdDailyQueryUrl = 'https://kunce-store.jddj.com/api/wm/view/data/realOverv
 const jdMonthApi = 'dsm.o2o.settlement.store.stats.getBillOrderMonthStatsDetail';
 const macEdge = '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge';
 const platformTypes = { taobao_flash: { name: '淘宝闪购' }, meituan_waimai: { name: '美团外卖' }, jd_dada: { name: '京东秒送' } };
+const businessTimezone = 'Asia/Shanghai';
 const remoteBrowserWidth = Number(process.env.REMOTE_BROWSER_WIDTH || 1280);
 const remoteBrowserHeight = Number(process.env.REMOTE_BROWSER_HEIGHT || (process.env.REMOTE_DESKTOP === 'true' ? 1400 : 900));
 
@@ -435,7 +436,7 @@ async function connectMeituanBrowser(platformId) {
     '--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check',
     '--lang=zh-CN', '--no-sandbox', '--enable-webgl', '--ignore-gpu-blocklist', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--disable-gpu-sandbox',
     ...(process.env.REMOTE_DESKTOP === 'true' ? [] : ['--window-position=-32000,-32000']), `--window-size=${remoteBrowserWidth},${remoteBrowserHeight}`, meituanLoginUrl,
-  ], { detached: true, stdio: 'ignore' });
+  ], { detached: true, stdio: 'ignore', env: { ...process.env, TZ: businessTimezone } });
   let launchError;
   let exitDescription;
   let lastConnectionError;
@@ -465,6 +466,7 @@ async function connectMeituanBrowser(platformId) {
 async function applyMeituanDesktopIdentity(context, page) {
   try {
     const cdp = await context.newCDPSession(page);
+    await cdp.send('Emulation.setTimezoneOverride', { timezoneId: businessTimezone });
     await cdp.send('Emulation.setUserAgentOverride', { userAgent: meituanDesktopUserAgent, platform: 'macOS' });
     return cdp;
   } catch {
@@ -480,7 +482,7 @@ async function sessionFor(platformId) {
   if (!platform) throw new Error('平台不存在');
   if (platform.type === 'meituan_waimai') {
     const externalBrowser = await connectMeituanBrowser(platformId);
-    const context = externalBrowser.contexts()[0] || await externalBrowser.newContext({ locale: 'zh-CN' });
+    const context = externalBrowser.contexts()[0] || await externalBrowser.newContext({ locale: 'zh-CN', timezoneId: businessTimezone });
     const state = savedStorageState(platformId);
     if (state?.cookies?.length) await context.addCookies(state.cookies);
     const page = context.pages().find((candidate) => !candidate.url().startsWith('about:blank')) || await context.newPage();
@@ -491,7 +493,7 @@ async function sessionFor(platformId) {
     return session;
   }
   const state = savedStorageState(platformId);
-  const context = await (await ensureBrowser()).newContext({ locale: 'zh-CN', viewport: { width: remoteBrowserWidth, height: remoteBrowserHeight }, ...(state ? { storageState: state } : {}) });
+  const context = await (await ensureBrowser()).newContext({ locale: 'zh-CN', timezoneId: businessTimezone, viewport: { width: remoteBrowserWidth, height: remoteBrowserHeight }, ...(state ? { storageState: state } : {}) });
   const page = await context.newPage();
   const session = createSession(context, page);
   sessions.set(platformId, session);
