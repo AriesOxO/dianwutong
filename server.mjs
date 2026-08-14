@@ -1735,7 +1735,10 @@ async function bodyOf(request) {
   return body ? JSON.parse(body) : {};
 }
 function idFrom(pathname, pattern) { return Number(pathname.match(pattern)?.[1]); }
-function json(response, payload, status = 200) { response.writeHead(status, { 'content-type': 'application/json' }); response.end(JSON.stringify(payload)); }
+function json(response, payload, status = 200) {
+  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store, no-cache, must-revalidate, max-age=0' });
+  response.end(JSON.stringify(payload));
+}
 
 const vncTarget = { host: '127.0.0.1', port: 6080 };
 

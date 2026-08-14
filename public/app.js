@@ -16,6 +16,7 @@ let historyShopFilter = 'all';
 let historyPlatformFilter = 'all';
 let lastOperation;
 let online = navigator.onLine;
+let dashboardLoadSequence = 0;
 
 function today() {
   const parts = new Intl.DateTimeFormat('en', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' })
@@ -288,9 +289,18 @@ function setBusy(item, busy, busyLabel = '处理中...') {
 async function action(item, task, success) { setBusy(item, true); showNotice(); try { await task(); await load(); if (success) showNotice(success); } catch (error) { showNotice(error.message, true); } finally { setBusy(item, false); } }
 
 async function load() {
+  const sequence = ++dashboardLoadSequence;
   const date = $('#date').value;
-  model = await request(`/api/dashboard?date=${encodeURIComponent(date)}`);
-  render();
+  try {
+    const dashboard = await request(`/api/dashboard?date=${encodeURIComponent(date)}&_=${sequence}`, { cache: 'no-store' });
+    if (sequence !== dashboardLoadSequence) return false;
+    model = dashboard;
+    render();
+    return true;
+  } catch (error) {
+    if (sequence !== dashboardLoadSequence) return false;
+    throw error;
+  }
 }
 
 async function retryJob(trigger, job) {
