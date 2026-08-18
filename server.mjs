@@ -294,7 +294,7 @@ async function ensureBrowser() {
 }
 
 function createSession(context, page, extra = {}) {
-  const session = { context, page, authorization: undefined, capturedKsid: undefined, detectedShopId: undefined };
+  const session = { context, page, authorization: undefined, capturedKsid: undefined, detectedShopId: undefined, ...extra };
   page.on('request', async (request) => {
     const headers = await request.headers();
     if (headers.ksid) session.capturedKsid = headers.ksid;
@@ -318,6 +318,13 @@ function createSession(context, page, extra = {}) {
       session.meituanSettleListRequest = {
         url: request.url(),
         headers: Object.fromEntries(allowedHeaders.filter((name) => headers[name]).map((name) => [name, headers[name]])),
+      };
+    }
+    if (new URL(request.url()).pathname === '/v2/index/r/businessOverview') {
+      const headers = await request.headers();
+      session.meituanBusinessRequest = {
+        url: request.url(), method: request.method(), body: request.postData() || undefined,
+        contentType: headers['content-type'] || undefined,
       };
     }
     if (/(^|\.)jddj\.com\b/.test(new URL(request.url()).hostname)) {
@@ -487,7 +494,7 @@ async function sessionFor(platformId) {
     if (state?.cookies?.length) await context.addCookies(state.cookies);
     const page = context.pages().find((candidate) => !candidate.url().startsWith('about:blank')) || await context.newPage();
     const identityCdp = await applyMeituanDesktopIdentity(context, page);
-    const session = createSession(context, page, { browser: externalBrowser, external: true, identityCdp });
+    const session = createSession(context, page, { platformId, browser: externalBrowser, external: true, identityCdp });
     externalBrowser.on('disconnected', () => sessions.delete(platformId));
     sessions.set(platformId, session);
     return session;
@@ -495,7 +502,7 @@ async function sessionFor(platformId) {
   const state = savedStorageState(platformId);
   const context = await (await ensureBrowser()).newContext({ locale: 'zh-CN', timezoneId: businessTimezone, viewport: { width: remoteBrowserWidth, height: remoteBrowserHeight }, ...(state ? { storageState: state } : {}) });
   const page = await context.newPage();
-  const session = createSession(context, page);
+  const session = createSession(context, page, { platformId });
   sessions.set(platformId, session);
   return session;
 }
@@ -1252,17 +1259,77 @@ function meituanHistoricalPerformance(range, settlement) {
   };
 }
 
-async function meituanBusinessOverview(session) {
+function meituanOverviewUsable(response) {
+  return Boolean(response && !response.error && response.status >= 200 && response.status < 300
+    && response.payload && typeof response.payload === 'object' && response.payload.data && typeof response.payload.data === 'object');
+}
+
+async function replayMeituanBusinessRequest(session) {
+  const captured = session.meituanBusinessRequest;
+  if (!captured?.url) return undefined;
+  try {
+    const result = await session.page.evaluate(async ({ url, method, body, contentType }) => {
+      const response = await fetch(url, {
+        method,
+        body: method === 'GET' || method === 'HEAD' ? undefined : body,
+        headers: contentType ? { 'content-type': contentType } : undefined,
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      const text = await response.text();
+      let payload;
+      try { payload = JSON.parse(text); } catch { payload = undefined; }
+      return { status: response.status, payload, url: response.url };
+    }, captured);
+    if (meituanOverviewUsable(result)) return result;
+  } catch {
+    // 当前页面可能仍在跳转，交由下一次页面重载重新生成请求。
+  }
+  return undefined;
+}
+
+async function loadMeituanBusinessOverview(session, reload = false) {
   session.meituanBusinessResponse = undefined;
+  session.meituanBusinessRequest = undefined;
   const responsePromise = waitForJsonResponse(
     session.page,
     (response) => new URL(response.url()).pathname === '/v2/index/r/businessOverview',
-    { timeout: 35_000 },
+    { timeout: 15_000 },
   );
-  await session.page.goto(meituanHomeUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+  let navigationError;
+  try {
+    if (reload) await session.page.reload({ waitUntil: 'domcontentloaded', timeout: 20_000 });
+    else await session.page.goto(meituanHomeUrl, { waitUntil: 'domcontentloaded', timeout: 20_000 });
+  } catch (error) {
+    navigationError = error;
+  }
   const overview = await responsePromise;
-  if (overview.error) throw new Error('未获取到美团商家首页经营概况');
-  return overview;
+  if (meituanOverviewUsable(overview)) return { overview };
+  return { overview, navigationError };
+}
+
+async function meituanBusinessOverview(session) {
+  let attempt = await loadMeituanBusinessOverview(session);
+  if (meituanOverviewUsable(attempt.overview)) return attempt.overview;
+
+  const replayed = await replayMeituanBusinessRequest(session);
+  if (replayed) {
+    console.warn(`美团平台 ${session.platformId || 'unknown'} 首页经营概况使用实时请求重放`);
+    return replayed;
+  }
+
+  attempt = await loadMeituanBusinessOverview(session, true);
+  if (meituanOverviewUsable(attempt.overview)) return attempt.overview;
+
+  const replayedAfterReload = await replayMeituanBusinessRequest(session);
+  if (replayedAfterReload) {
+    console.warn(`美团平台 ${session.platformId || 'unknown'} 首页经营概况重载后使用请求重放`);
+    return replayedAfterReload;
+  }
+
+  if (session.page.url().includes('/login')) throw new Error('美团登录态已失效，请重新登录');
+  if (attempt.navigationError?.name === 'TimeoutError') throw new Error('美团商家首页加载超时，未获取经营概况');
+  throw new Error('未获取到美团商家首页经营概况，请稍后重试');
 }
 
 async function meituanReconciliationPageUrl(session, auth) {
