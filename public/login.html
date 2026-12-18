@@ -13,11 +13,11 @@
         <p class="eyebrow">多平台商家管理</p>
         <h1 id="login-title">店务通</h1>
         <form id="login-form">
-          <label>用户名<input id="login-username" autocomplete="username" required /></label>
-          <label>密码<input id="login-password" type="password" autocomplete="current-password" required /></label>
+          <label>用户名<input id="login-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" aria-describedby="login-notice" required /></label>
+          <label>密码<input id="login-password" name="password" type="password" autocomplete="current-password" aria-describedby="login-notice" required /></label>
           <button class="dark-button" type="submit">登录</button>
         </form>
-        <p class="notice" id="login-notice" role="alert"></p>
+        <p class="notice" id="login-notice" role="alert" aria-atomic="true"></p>
       </section>
     </main>
     <script src="/login.js"></script>

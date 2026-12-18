@@ -15,7 +15,7 @@
       </header>
 
       <nav class="view-tabs" aria-label="功能导航">
-        <button type="button" data-view="overview">概览</button>
+        <button type="button" data-view="overview" aria-current="page">概览</button>
         <button type="button" data-view="shops">门店</button>
         <button type="button" data-view="history">历史</button>
         <button type="button" data-view="reviews">差评申诉</button>
@@ -35,7 +35,7 @@
       <section class="view-pane" data-view-pane="shops" hidden>
         <section class="add-shop" aria-label="新建店铺">
           <h2>门店</h2>
-          <form id="shop-form"><input id="shop-name" required maxlength="40" placeholder="例如：西湖店" /><button>添加</button></form>
+          <form id="shop-form"><label class="sr-only" for="shop-name">新门店名称</label><input id="shop-name" name="shopName" required maxlength="40" autocomplete="off" placeholder="例如：西湖店" /><button type="submit">添加</button></form>
         </section>
         <section class="command-bar" aria-label="已选门店汇总操作">
           <span id="selection-summary">未选择门店</span>
@@ -100,17 +100,17 @@
       </section>
       <p class="notice" id="notice" role="status"></p>
     </main>
-    <section id="remote-login" class="remote-login" hidden aria-label="远程登录窗口">
+    <section id="remote-login" class="remote-login" hidden role="dialog" aria-modal="true" aria-labelledby="remote-title" aria-describedby="remote-status" tabindex="-1">
       <div class="remote-login-panel">
-        <header class="remote-login-header"><div><strong id="remote-title">登录</strong><small id="remote-status">正在连接</small></div><div class="remote-login-controls"><button id="remote-reconnect" type="button">重连</button><button id="remote-fullscreen" type="button">全屏</button><button id="remote-close" type="button" aria-label="关闭">关闭</button></div></header>
+        <header class="remote-login-header"><div><strong id="remote-title">登录</strong><small id="remote-status" role="status">正在连接</small></div><div class="remote-login-controls"><button id="remote-reconnect" type="button">重连</button><button id="remote-fullscreen" type="button">全屏</button><button id="remote-close" type="button" aria-label="关闭远程登录窗口">关闭</button></div></header>
         <div class="remote-screen-wrap"><img id="remote-screen" alt="登录页面" /><iframe id="remote-vnc" title="远程浏览器" hidden></iframe></div>
-        <form id="remote-type-form" class="remote-type-form"><input id="remote-text" autocomplete="off" placeholder="输入账号、密码或验证码" /><button type="submit">输入</button></form>
+        <form id="remote-type-form" class="remote-type-form"><label class="sr-only" for="remote-text">向远程登录页面输入内容</label><input id="remote-text" autocomplete="off" spellcheck="false" placeholder="输入账号、密码或验证码" /><button type="submit">输入</button></form>
         <div id="remote-keys" class="remote-keys"><button type="button" data-remote-key="Tab">Tab</button><button type="button" data-remote-key="Backspace">删除</button><button type="button" data-remote-key="Enter">确认</button><button type="button" data-remote-key="Escape">返回</button></div>
       </div>
     </section>
-    <dialog id="confirm-dialog" class="confirm-dialog"><form method="dialog"><p class="eyebrow">请确认操作</p><h2 id="confirm-title">确认推送</h2><p id="confirm-message"></p><label id="confirm-refresh-option" class="confirm-refresh-option" hidden><input id="confirm-refresh" type="checkbox" /> 先刷新数据再推送</label><div class="dialog-actions"><button value="cancel" class="outline-button">取消</button><button value="confirm" class="dark-button" id="confirm-submit">确认</button></div></form></dialog>
-    <dialog id="job-dialog" class="job-dialog"><form method="dialog"><p class="eyebrow">自动任务详情</p><h2 id="job-dialog-title">任务</h2><p id="job-dialog-summary"></p><dl id="job-dialog-details"></dl><p id="job-dialog-error" class="job-dialog-error" hidden></p><div class="dialog-actions"><button value="close" class="outline-button">关闭</button></div></form></dialog>
-    <template id="empty-template"><div class="empty"><strong>还没有店铺</strong><p>新建店铺后添加淘宝闪购平台，即可开始登录和查询业绩。</p></div></template>
+    <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message"><form method="dialog"><p class="eyebrow">请确认操作</p><h2 id="confirm-title">确认推送</h2><p id="confirm-message"></p><label id="confirm-refresh-option" class="confirm-refresh-option" hidden><input id="confirm-refresh" type="checkbox" /> 先刷新数据再推送</label><div class="dialog-actions"><button value="cancel" class="outline-button">取消</button><button value="confirm" class="dark-button" id="confirm-submit">确认</button></div></form></dialog>
+    <dialog id="job-dialog" class="job-dialog" aria-labelledby="job-dialog-title" aria-describedby="job-dialog-summary"><form method="dialog"><p class="eyebrow">自动任务详情</p><h2 id="job-dialog-title">任务</h2><p id="job-dialog-summary"></p><dl id="job-dialog-details"></dl><p id="job-dialog-error" class="job-dialog-error" hidden></p><div class="dialog-actions"><button value="close" class="outline-button">关闭</button></div></form></dialog>
+    <template id="empty-template"><div class="empty"><strong>还没有门店</strong><p>新建门店后添加淘宝闪购、美团外卖或京东秒送平台，即可登录并同步业绩。</p></div></template>
     <script src="/app.js"></script>
   </body>
 </html>

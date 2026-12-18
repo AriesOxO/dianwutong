@@ -1,4 +1,4 @@
-:root { color: #18232e; background: #f5f7f8; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }
+:root { --text-muted: #596b7a; --income-color: #b93c17; color: #18232e; background: #f5f7f8; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }
 * { box-sizing: border-box; } body { margin: 0; min-width: 320px; } button, input, select { font: inherit; } button { border: 0; cursor: pointer; font-weight: 650; } button:disabled { cursor: wait; opacity: .58; }
 .auth-view { min-height: 100dvh; display: grid; place-items: center; padding: 20px; background: #f5f7f8; }.auth-panel { width: min(100%, 390px); padding: 26px 22px; background: #fff; border: 1px solid #dce3e8; border-radius: 8px; }.auth-panel h1 { margin: 0 0 8px; }.auth-hint { color: #687686; font-size: 13px; }.auth-panel form { display: grid; gap: 12px; margin-top: 20px; }.auth-panel label { color: #617082; font-size: 12px; }.auth-panel input { margin-top: 5px; }.auth-panel .dark-button { width: 100%; margin-top: 4px; }.auth-panel .notice { margin-bottom: 0; }
 .app-shell { max-width: 760px; margin: 0 auto; padding: 28px 16px calc(34px + env(safe-area-inset-bottom)); }.topbar { display: flex; align-items: end; justify-content: space-between; gap: 16px; }.eyebrow { margin: 0 0 7px; color: #738090; font-size: 13px; } h1 { margin: 0; font-size: 28px; letter-spacing: 0; } h2 { margin: 0; font-size: 17px; letter-spacing: 0; } p { margin-top: 0; }
@@ -32,3 +32,105 @@ input, select { width: 100%; height: 43px; padding: 0 10px; color: #18232e; back
 .history-table-wrap { margin-top: 11px; overflow-x: auto; border-top: 1px solid #dce4e8; border-bottom: 1px solid #dce4e8; }.history-table { width: 100%; border-collapse: collapse; color: #405563; font-size: 13px; }.history-table th { padding: 9px 10px; color: #718091; background: #f4f7f8; font-size: 11px; font-weight: 650; text-align: right; white-space: nowrap; }.history-table th:first-child, .history-table td:first-child { text-align: left; }.history-sort { min-height: 24px; padding: 0; color: inherit; background: transparent; font-size: inherit; font-weight: inherit; }.history-table td { padding: 11px 10px; border-top: 1px solid #e4eaed; text-align: right; white-space: nowrap; }.history-table td > span { color: #344d5a; }.history-data-row { cursor: pointer; }.history-data-row:hover, .history-data-row:focus { background: #f5f9fa; outline: none; }.history-data-row[aria-expanded='true'] { background: #f0f6f7; }.history-expected > span { color: #d74c21 !important; font-weight: 700; }.history-detail-row td { padding: 10px; color: #718091; background: #f7fafb; font-size: 12px; line-height: 1.5; text-align: left; white-space: normal; }
 @media (max-width: 639px) { .date-controls { grid-template-columns: 1fr; width: 142px; }.date-shortcuts { padding-bottom: 0; }.operation-report { gap: 8px; }.operation-report > div { min-width: 0; }.job-history li { align-items: flex-start; flex-direction: column; gap: 5px; }.job-history span { text-align: left; }.job-actions { gap: 14px; }.remote-login-controls button:not(#remote-close) { display: block; } }
 @media (max-width: 639px) { .history-table-wrap { overflow: visible; }.history-table, .history-table tbody { display: block; }.history-table thead { display: none; }.history-table tr { display: block; }.history-detail-row[hidden] { display: none; }.history-data-row { display: grid; grid-template-areas: 'date expected' 'pending pending' 'orders average' 'queried queried'; grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; padding: 11px 0; border-top: 1px solid #e4eaed; }.history-table tbody .history-data-row:first-child { border-top: 0; }.history-table td { display: flex; align-items: baseline; justify-content: space-between; min-width: 0; padding: 0 10px; border: 0; text-align: right; white-space: normal; }.history-table td::before { margin-right: 8px; color: #788694; content: attr(data-label); font-size: 11px; text-align: left; }.history-table td > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }.history-date { grid-area: date; justify-content: flex-start !important; }.history-date::before { display: none; }.history-date > span { color: #344d5a; font-weight: 700; }.history-expected { grid-area: expected; }.history-pending { grid-area: pending; margin-top: 7px; padding-top: 7px !important; border-top: 1px dashed #e0e7ea !important; }.history-orders { grid-area: orders; margin-top: 7px; }.history-average { grid-area: average; margin-top: 7px; }.history-queried { grid-area: queried; margin-top: 7px; }.history-detail-row { padding: 0 10px 10px; background: #f7fafb; }.history-detail-row td { display: block; padding: 10px; }.history-detail-row td::before { display: none; } }
+
+/* 保证模式切换后的隐藏控件不参与布局或键盘导航。 */
+[hidden] { display: none !important; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+button, input, select, summary { -webkit-tap-highlight-color: transparent; }
+button, summary { touch-action: manipulation; }
+button { min-height: 44px; line-height: 1.35; }
+input, select { min-width: 0; min-height: 44px; }
+input[type='checkbox'] { min-height: 0; accent-color: #294c5d; }
+.dark-button, .outline-button, .add-shop button, .auth-panel button { min-height: 44px; }
+input[aria-invalid='true'] { border-color: #aa3d1d; box-shadow: 0 0 0 1px #aa3d1d; }
+:focus-visible, .history-data-row:focus-visible { outline: 3px solid #176b8a; outline-offset: 3px; }
+
+/* 辅助文字和较小的金额文字保持清晰，沿用现有浅色品牌。 */
+.eyebrow, .user-line, .date-field small, .overview-total span, .overview-total small,
+.overview-shop-heading small, .overview-shop-metrics, .section-hint, .shop-name p,
+.total span, .platform-title small, .platform-value small, .platform-metrics dt,
+.settings p, .settings label, .config-note, .data-status, .job-dialog dt,
+.version-history, .history-table th, .history-detail-row td, .remote-login-header small,
+.review-card .history-group-heading small { color: var(--text-muted); }
+.config-note { color: var(--text-muted) !important; }
+.history-table td::before { color: var(--text-muted); }
+.overview-total strong, .overview-shop-income, .total b, .platform-value { color: var(--income-color); font-variant-numeric: tabular-nums; }
+.history-expected > span { color: var(--income-color) !important; }
+.network-status, .platform-login-badge.ok, .platform-login-badge.saved, .platform-status.ok { color: #10734f; }
+
+/* 让各视图的主操作在手机上容易点按，并为键盘焦点留出空间。 */
+.view-tabs button, .shop-actions button, .platform-actions button, .platform-form button,
+.platform-menu > summary, .inline-rename button, .command-actions .text-button,
+.operation-report > .text-button, .job-actions .text-button, .date-shortcuts button,
+.remote-login-header button, .remote-login-controls button, .remote-type-form button,
+.remote-keys button, .history-sort { min-height: 44px; }
+.text-button { padding: 8px 6px; }
+#logout { min-width: 44px; }
+.view-tabs button { min-width: 0; padding: 6px 2px; }
+.view-tabs button[aria-current='page'] { color: #192c38; background: #fff; box-shadow: 0 1px 2px rgba(20, 40, 55, .12); }
+.platform-menu > summary { display: flex; align-items: center; }
+.inline-rename input { height: 44px; }
+.date-shortcuts { padding-bottom: 18px; }
+.date-shortcuts button { padding: 0 8px; }
+
+/* 不裁切长名称；金额、说明和评价在窄屏上按可用宽度换行。 */
+.app-shell > *, .topbar > div:first-child, .overview-shop-heading,
+.platform-head, .platform-title, .history-group, .review-card, .job-history li > div:first-child { min-width: 0; }
+.platform-title { flex: 1 1 0; }
+.platform-title strong, .platform-id-line, .overview-shop-heading strong,
+.user-line, .notice,
+.overview-shop-heading small, .platform-error, .operation-report p, .operation-report li,
+.history-group h3, .review-card strong, .review-content, .job-history strong,
+.job-history span, .version-history span, .remote-login-header strong { overflow-wrap: anywhere; }
+.platform-value { flex: 0 1 auto; max-width: 48%; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.platform-value small { white-space: normal; }
+.total { min-width: 0; max-width: 185px; overflow-wrap: anywhere; }
+.overview-shop-income { max-width: 11ch; white-space: normal; overflow-wrap: anywhere; }
+.overview-shop-metrics { flex-wrap: wrap; row-gap: 6px; }
+.version-history li { align-items: flex-start; }
+.version-history strong { flex: 0 0 auto; }
+.version-history span { min-width: 0; }
+.review-card .history-group-heading { align-items: flex-start; flex-wrap: wrap; }
+.review-content { line-height: 1.6; }
+.platform-form button { height: auto; }
+
+/* 设置表单按内容分组排列，避免八个字段被旧六列网格挤压。 */
+.settings { margin-top: 0; padding-top: 4px; border-top: 0; }
+.settings .schedule-form { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; align-items: end; }
+.schedule-form > button { grid-column: 1 / -1; justify-self: start; }
+.schedule-heading { margin-top: 22px; padding-top: 18px; }
+.version-info { margin-top: 22px; padding-top: 18px; }
+
+.remote-login-panel { min-width: 0; }
+.remote-login-header > div:first-child { min-width: 0; flex: 1; }
+.remote-login-controls { flex: 0 0 auto; }
+.remote-login-header button { padding: 0 9px; }
+.remote-login-open { overflow: hidden; }
+.confirm-dialog, .job-dialog { max-height: calc(100dvh - 32px); overflow-y: auto; }
+.dialog-actions { flex-wrap: wrap; }
+
+@media (min-width: 900px) {
+  .settings .schedule-form { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }
+}
+@media (max-width: 639px) {
+  .app-shell { padding-top: 20px; }
+  .topbar { gap: 10px; }
+  .topbar > div:first-child { flex: 1; }
+  .date-controls { flex: 0 0 142px; }
+  .date-shortcuts { padding-bottom: 0; }
+  .view-tabs { gap: 2px; padding: 3px; margin-top: 18px; }
+  .view-tabs button { font-size: 12px; }
+  .platform-value { max-width: 46%; }
+  .total { max-width: 132px; }
+  .settings .schedule-form { grid-template-columns: 1fr !important; }
+  .schedule-form > button { width: 100%; }
+  .version-history li { gap: 10px; }
+  .version-history span { text-align: left; }
+  .history-table td > span { overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere; }
+  .history-data-row { row-gap: 4px; }
+  .remote-login-controls { gap: 4px; }
+  .remote-login-header small { max-width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; animation: none !important; }
+}

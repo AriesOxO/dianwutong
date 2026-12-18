@@ -1,12 +1,14 @@
 {
   "name": "dianwutong",
   "private": true,
-  "version": "0.2.5",
+  "version": "0.2.6",
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env server.mjs",
-    "dev": "node --env-file-if-exists=.env --watch server.mjs"
+    "dev": "node --env-file-if-exists=.env --watch server.mjs",
+    "test": "node --test --test-concurrency=2 \"tests/*.test.mjs\""
   },
+  "engines": { "node": ">=22.14.0", "npm": ">=10" },
   "dependencies": {
     "better-sqlite3": "^13.0.3",
     "playwright": "^1.59.1"

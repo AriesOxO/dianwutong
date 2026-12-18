@@ -1,11 +1,18 @@
-import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, scryptSync } from 'node:crypto';
 import { createServer, request as httpRequest } from 'node:http';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { execFile, spawn } from 'node:child_process';
-import { promisify } from 'node:util';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer as createNetServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, relative, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
 import Database from 'better-sqlite3';
 import { chromium } from 'playwright';
+import { createOperationQueue } from './lib/operation-queue.mjs';
+import { createRemoteDesktopManager } from './lib/remote-desktop.mjs';
+import { createTaskScheduler } from './lib/task-scheduler.mjs';
+import { businessDate, inputName, integerParameter, migrateRepository, createPerformanceStore, createDashboardQueries, performanceHistory, requestError } from './lib/repository.mjs';
+import { verifyPassword, createLoginGuard, isTrustedOrigin, readJsonBody, fetchWithTimeout } from './lib/http-utils.mjs';
 
 const port = Number(process.env.PORT || 3000);
 const databaseFile = process.env.DATABASE_FILE || './data/flash-sale.sqlite';
@@ -23,7 +30,6 @@ const meituanFinanceRoute = 'https://e.waimai.meituan.com/?time=__TIME__#https:/
 const meituanReconciliationRoute = 'https://e.waimai.meituan.com/?time=__TIME__#https://waimaieapp.meituan.com/gw/static_resource/finance';
 const meituanSettleListPath = '/finance/waimai/poiSettleBill/api/v2/settleBillList';
 const meituanFinanceOrigin = 'https://waimaieapp.meituan.com';
-const meituanDebugPortBase = Number(process.env.MEITUAN_DEBUG_PORT_BASE || 9400);
 const meituanDesktopUserAgent = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36 Edg/151.0.0.0';
 const jdLoginUrl = 'https://store.jddj.com/base/login';
 const jdHomeUrl = 'https://store.jddj.com/';
@@ -74,9 +80,10 @@ db.exec(`
   );
   CREATE TABLE IF NOT EXISTS shops (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
     user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id, name)
   );
   CREATE TABLE IF NOT EXISTS platforms (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -218,29 +225,16 @@ for (const [name, definition] of Object.entries({
     db.exec(`ALTER TABLE user_settings ADD COLUMN ${name} ${definition}`);
   }
 }
+migrateRepository(db);
 db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS platforms_type_merchant_shop_unique
   ON platforms(type, merchant_shop_id) WHERE merchant_shop_id NOT LIKE 'pending-%'`);
-
-// 服务重启或浏览器异常退出后，释放遗留的执行中任务，避免任务永久卡住。
-const recoveredJobs = db.prepare(`UPDATE sync_jobs
-  SET status = 'failed', error_message = COALESCE(error_message, '服务重启前任务未完成'), finished_at = CURRENT_TIMESTAMP
-  WHERE status = 'running' AND started_at < datetime('now', '-15 minutes')`).run();
-if (recoveredJobs.changes) console.warn(`已回收 ${recoveredJobs.changes} 个超时自动任务`);
 
 function passwordHash(password) {
   const salt = randomBytes(16);
   return `scrypt$${salt.toString('base64url')}$${scryptSync(password, salt, 64).toString('base64url')}`;
 }
 
-function passwordMatches(password, stored) {
-  const [, saltText, hashText] = String(stored || '').split('$');
-  if (!saltText || !hashText) return false;
-  try {
-    const actual = scryptSync(password, Buffer.from(saltText, 'base64url'), 64);
-    const expected = Buffer.from(hashText, 'base64url');
-    return actual.length === expected.length && timingSafeEqual(actual, expected);
-  } catch { return false; }
-}
+async function passwordMatches(password, stored) { return verifyPassword(password, stored); }
 
 function ensureInitialUser() {
   const count = db.prepare('SELECT COUNT(*) AS count FROM users').get().count;
@@ -266,19 +260,28 @@ function ensureInitialUser() {
       VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET
       dingtalk_token = COALESCE(user_settings.dingtalk_token, excluded.dingtalk_token),
       dingtalk_secret = COALESCE(user_settings.dingtalk_secret, excluded.dingtalk_secret)`).run(user.id, token?.value || null, secret?.value || null);
+    // 旧配置只迁移给原管理员，不再作为其他用户的默认机器人。
+    db.prepare('DELETE FROM settings WHERE key IN (?, ?)').run('dingtalk_token', 'dingtalk_secret');
   }
   db.prepare('INSERT INTO user_settings (user_id) VALUES (?) ON CONFLICT(user_id) DO NOTHING').run(user.id);
 }
 ensureInitialUser();
 
-let browser;
 const sessions = new Map();
 const platformLocks = new Map();
-let browserOperationTail = Promise.resolve();
-const execFileAsync = promisify(execFile);
+const platformOperationSignals = new Map();
+const closingPlatformSessions = new Map();
+const browserOperations = createOperationQueue({ concurrency: Number(process.env.BROWSER_CONCURRENCY || 2), maxPending: 128 });
+const remoteDesktops = createRemoteDesktopManager({ width: remoteBrowserWidth, height: remoteBrowserHeight, onExpire: (platformId) => closePlatformSession(platformId) });
 
 const sessionCookieName = 'shop_session';
 const sessionTtlMs = 7 * 24 * 60 * 60 * 1000;
+const loginGuard = createLoginGuard();
+const missingUserPasswordHash = passwordHash(randomBytes(32).toString('hex'));
+const currentUserStatement = db.prepare(`SELECT users.* FROM user_sessions JOIN users ON users.id = user_sessions.user_id
+  WHERE user_sessions.token_hash = ? AND julianday(user_sessions.expires_at) > julianday('now') AND users.enabled = 1`);
+const deleteExpiredSessions = db.prepare("DELETE FROM user_sessions WHERE julianday(expires_at) <= julianday('now') OR julianday(expires_at) IS NULL");
+deleteExpiredSessions.run();
 
 function sessionHash(token) { return createHash('sha256').update(token).digest('hex'); }
 function requestCookieValue(request, name) {
@@ -288,11 +291,12 @@ function requestCookieValue(request, name) {
 function currentUser(request) {
   const token = requestCookieValue(request, sessionCookieName);
   if (!token) return undefined;
-  const session = db.prepare(`SELECT users.* FROM user_sessions JOIN users ON users.id = user_sessions.user_id
-    WHERE user_sessions.token_hash = ? AND user_sessions.expires_at > CURRENT_TIMESTAMP AND users.enabled = 1`).get(sessionHash(token));
+  if (token.length > 128) return undefined;
+  const session = currentUserStatement.get(sessionHash(token));
   return session;
 }
 function issueSession(userId) {
+  deleteExpiredSessions.run();
   const token = randomBytes(32).toString('base64url');
   db.prepare('INSERT INTO user_sessions (user_id, token_hash, expires_at) VALUES (?, ?, ?)')
     .run(userId, sessionHash(token), new Date(Date.now() + sessionTtlMs).toISOString());
@@ -307,8 +311,9 @@ function requireUser(request) {
   if (!user) { const error = new Error('请先登录'); error.status = 401; throw error; }
   return user;
 }
-function setSessionCookie(response, token, maxAge = sessionTtlMs / 1000) {
-  response.setHeader('set-cookie', `${sessionCookieName}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`);
+function setSessionCookie(response, token, maxAge = sessionTtlMs / 1000, request) {
+  const secure = process.env.COOKIE_SECURE === 'true' || (process.env.COOKIE_SECURE !== 'false' && (process.env.NODE_ENV === 'production' || request?.socket.encrypted));
+  response.setHeader('set-cookie', `${sessionCookieName}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`);
 }
 
 function userSettings(userId) {
@@ -328,21 +333,17 @@ function publicUserSettings(userId) {
   };
 }
 
-function browserOptions() {
+function browserOptions(desktop) {
   const executablePath = process.env.BROWSER_EXECUTABLE || (existsSync(macEdge) ? macEdge : undefined);
   return {
     headless: process.env.HEADLESS === 'true',
     args: process.env.REMOTE_DESKTOP === 'true' ? [`--window-size=${remoteBrowserWidth},${remoteBrowserHeight}`] : ['--window-position=-32000,-32000', '--window-size=1280,900'],
     ...(executablePath ? { executablePath } : {}),
+    ...(desktop ? { env: { ...process.env, ...desktop.env, TZ: businessTimezone } } : {}),
   };
 }
 
-function withBrowserOperation(task) {
-  const previous = browserOperationTail;
-  let release;
-  browserOperationTail = new Promise((resolve) => { release = resolve; });
-  return previous.catch(() => {}).then(task).finally(release);
-}
+function withBrowserOperation(task, options) { return browserOperations.run(task, options); }
 
 function waitForJsonResponse(page, predicate, options) {
   // 页面跳转或浏览器被关闭时，Playwright 可能无法再读取已匹配响应的 body。
@@ -356,21 +357,9 @@ function waitForJsonResponse(page, predicate, options) {
   }, (error) => ({ error }));
 }
 
-async function ensureBrowser() {
-  if (browser?.isConnected()) return browser;
-  browser = await chromium.launch(browserOptions());
-  browser.on('disconnected', () => {
-    browser = undefined;
-    for (const [platformId, session] of sessions) {
-      if (!session.external) sessions.delete(platformId);
-    }
-  });
-  return browser;
-}
-
 function createSession(context, page, extra = {}) {
   const session = { context, page, authorization: undefined, capturedKsid: undefined, detectedShopId: undefined, ...extra };
-  page.on('request', async (request) => {
+  const captureRequest = async (request) => {
     const headers = await request.headers();
     if (headers.ksid) session.capturedKsid = headers.ksid;
     const contextShopId = headers['x-agw-biz-context']?.match(/currentShopId=(\d+)/)?.[1];
@@ -428,7 +417,8 @@ function createSession(context, page, extra = {}) {
     }
     if (jdApi === 'dsm.newStore.settle.query.todayOrderSummary') session.jdTodaySummaryRequest = request.postData();
     if (jdApi === 'dsm.newStore.settle.bill.listSettleOrderByPage') session.jdSettledListRequest = request.postData();
-  });
+  };
+  page.on('request', (request) => { captureRequest(request).catch(() => {}); });
   page.on('response', async (response) => {
     const responseUrl = new URL(response.url());
     if (responseUrl.hostname === 'app-api.shop.ele.me' && responseUrl.pathname === '/ugc/invoke/') {
@@ -510,12 +500,14 @@ function storedAuthorizationSummary(platform) {
     : platform.type === 'jd_dada'
       ? cookies.filter(({ domain }) => /(^|\.)(jddj|jd)\.com$/.test(domain))
       : cookies.filter(({ domain }) => /(^|\.)(ele\.me|taobao\.com)$/.test(domain));
+  const verified = platformAuthStatus(platform.id)?.status === 'ok';
+  const hasMerchantId = /^\d{6,}$/.test(String(platform.merchant_shop_id || ''));
   const ok = platform.type === 'meituan_waimai'
     ? ['wmPoiId', 'acctId', 'token'].every((name) => matches(name, /(^|\.)meituan\.com$/))
     : platform.type === 'jd_dada'
-      ? ['thor', 'sdtoken', 'pin'].every((name) => matches(name, /(^|\.)(jddj|jd)\.com$/))
-      : matches('ksid', /(^|\.)(ele\.me|taobao\.com)$/);
-  return { ok, cookieCount: platformCookies.length };
+      ? ['thor', 'sdtoken', 'pin'].some((name) => matches(name, /(^|\.)(jddj|jd)\.com$/))
+      : matches('ksid', /(^|\.)(ele\.me|taobao\.com)$/) || (verified && hasMerchantId && platformCookies.length > 0);
+  return { ok, unknown: !ok && platform.type === 'taobao_flash' && hasMerchantId && platformCookies.length > 0, cookieCount: platformCookies.length };
 }
 
 function platformAuthStatus(platformId) {
@@ -557,23 +549,37 @@ function renewLoginLease(platformId, session) {
   session.loginTimeout.unref?.();
 }
 
-async function connectMeituanBrowser(platformId) {
-  const debugPort = meituanDebugPortBase + platformId;
-  const profile = `/tmp/merchant-performance-meituan-${platformId}-${process.pid}`;
-  let existingConnectionError;
-  try {
-    const existing = await fetch(`http://127.0.0.1:${debugPort}/json/version`);
-    if (existing.ok) {
-      try {
-        return { browser: await chromium.connectOverCDP(`http://127.0.0.1:${debugPort}`) };
-      } catch (error) {
-        existingConnectionError = error;
-      }
-    }
-  } catch {
-    // 尚未启动独立浏览器。
+async function removeBrowserProfile(directory) {
+  if (!directory) return;
+  const scoped = relative(resolve(tmpdir()), resolve(directory));
+  if (!/^dianwutong-browser-[^\\/]+$/.test(scoped)) throw new Error('浏览器临时目录超出允许范围');
+  await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+}
+
+async function availableDebugPort() {
+  const reservation = createNetServer();
+  await new Promise((done, reject) => { reservation.once('error', reject); reservation.listen(0, '127.0.0.1', done); });
+  const debugPort = reservation.address().port;
+  await new Promise((done) => reservation.close(done));
+  return debugPort;
+}
+
+async function stopBrowserProcess(child) {
+  if (!child || child.exitCode !== null) return;
+  let ended;
+  const finished = new Promise((done) => { ended = done; child.once('exit', done); });
+  try { child.kill('SIGTERM'); } catch { /* 子进程可能已结束。 */ }
+  await Promise.race([finished, new Promise((done) => setTimeout(done, 750))]);
+  if (child.exitCode === null) {
+    try { child.kill('SIGKILL'); } catch { /* 子进程可能已结束。 */ }
+    await Promise.race([finished, new Promise((done) => setTimeout(done, 250))]);
   }
-  if (existingConnectionError) throw new Error(`美团浏览器调试连接失败：${existingConnectionError.message}`);
+  child.removeListener('exit', ended);
+}
+
+async function connectMeituanBrowser(platformId, desktop) {
+  const debugPort = await availableDebugPort();
+  const profile = desktop?.profileDirectory || await mkdtemp(join(tmpdir(), 'dianwutong-browser-'));
   const executablePath = process.env.BROWSER_EXECUTABLE || (existsSync(macEdge) ? macEdge : chromium.executablePath());
   // 独立 Chromium 不带 Playwright 自动化标识，适合美团的真实交互登录。
   const child = spawn(executablePath, [
@@ -581,8 +587,10 @@ async function connectMeituanBrowser(platformId) {
     '--remote-debugging-address=127.0.0.1', '--remote-allow-origins=*', '--disable-dev-shm-usage', '--renderer-process-limit=4',
     '--disable-blink-features=AutomationControlled', '--no-first-run', '--no-default-browser-check',
     '--lang=zh-CN', '--no-sandbox', '--disable-gpu', '--disable-gpu-sandbox',
-    ...(process.env.REMOTE_DESKTOP === 'true' ? [] : ['--window-position=-32000,-32000']), `--window-size=${remoteBrowserWidth},${remoteBrowserHeight}`, meituanLoginUrl,
-  ], { detached: false, stdio: 'ignore', env: { ...process.env, TZ: businessTimezone } });
+    ...(process.env.REMOTE_DESKTOP === 'true' ? [] : ['--window-position=-32000,-32000']), `--window-size=${remoteBrowserWidth},${remoteBrowserHeight}`,
+    ...(process.env.HEADLESS === 'true' ? ['--headless=new'] : []),
+    meituanLoginUrl,
+  ], { windowsHide: true, detached: false, stdio: 'ignore', env: { ...process.env, ...desktop?.env, TZ: businessTimezone } });
   let launchError;
   let exitDescription;
   let lastConnectionError;
@@ -592,10 +600,10 @@ async function connectMeituanBrowser(platformId) {
     if (launchError || exitDescription) break;
     await new Promise((resolve) => setTimeout(resolve, 500));
     try {
-      const response = await fetch(`http://127.0.0.1:${debugPort}/json/version`);
+      const response = await fetch(`http://127.0.0.1:${debugPort}/json/version`, { signal: AbortSignal.timeout(2_000) });
       if (response.ok) {
-        const connected = await chromium.connectOverCDP(`http://127.0.0.1:${debugPort}`);
-        if (connected.contexts().length) return { browser: connected, browserProcess: child };
+        const connected = await chromium.connectOverCDP(`http://127.0.0.1:${debugPort}`, { timeout: 5_000 });
+        if (connected.contexts().length) return { browser: connected, browserProcess: child, profileDirectory: desktop ? undefined : profile };
         await connected.close();
       }
     } catch (error) {
@@ -603,7 +611,8 @@ async function connectMeituanBrowser(platformId) {
       lastConnectionError = error;
     }
   }
-  try { child.kill('SIGTERM'); } catch { /* 浏览器可能已自行退出。 */ }
+  await stopBrowserProcess(child);
+  if (!desktop) await removeBrowserProfile(profile).catch(() => {});
   const detail = exitDescription || launchError?.message || lastConnectionError?.message;
   throw new Error(`美团浏览器启动失败${detail ? `：${detail}` : ''}`);
 }
@@ -620,34 +629,67 @@ async function applyMeituanDesktopIdentity(context, page) {
   }
 }
 
-async function sessionFor(platformId) {
+async function sessionFor(platformId, desktopIdentity) {
+  await closingPlatformSessions.get(platformId);
+  const operationSignal = platformOperationSignals.get(platformId);
+  operationSignal?.throwIfAborted();
   const current = sessions.get(platformId);
   if (current?.page && !current.page.isClosed()) return current;
-  const platform = db.prepare('SELECT type FROM platforms WHERE id = ?').get(platformId);
-  if (!platform) throw new Error('平台不存在');
+  if (current) await closePlatformSession(platformId, { persist: false });
+  const platform = platformById(platformId);
+  let ownedBrowser, ownedProfile, ownedProcess;
+  const desktop = remoteDesktops.enabled
+    ? await remoteDesktops.acquire({ platformId, userId: platform.user_id, sessionId: desktopIdentity?.sessionId || `internal:${process.pid}` })
+    : undefined;
+  const checkCreation = () => {
+    operationSignal?.throwIfAborted();
+    if (desktop && remoteDesktops.get(platformId)?.id !== desktop.id) throw requestError('远程登录窗口已关闭，请重新打开', 409);
+    if (desktopIdentity && !db.prepare('SELECT 1 FROM user_sessions WHERE token_hash=? AND user_id=? AND julianday(expires_at)>julianday(?)').get(desktopIdentity.sessionId, platform.user_id, new Date().toISOString())) throw requestError('请先登录', 401);
+  };
+  try {
+  checkCreation();
   if (platform.type === 'meituan_waimai') {
-    const { browser: externalBrowser, browserProcess } = await connectMeituanBrowser(platformId);
+    const { browser: externalBrowser, browserProcess, profileDirectory } = await connectMeituanBrowser(platformId, desktop);
+    ownedBrowser = externalBrowser; ownedProfile = profileDirectory; ownedProcess = browserProcess;
     const context = externalBrowser.contexts()[0] || await externalBrowser.newContext({ locale: 'zh-CN', timezoneId: businessTimezone });
     const state = savedStorageState(platformId);
     if (state?.cookies?.length) await context.addCookies(state.cookies);
     const page = context.pages().find((candidate) => !candidate.url().startsWith('about:blank')) || await context.newPage();
     const identityCdp = await applyMeituanDesktopIdentity(context, page);
-    const session = createSession(context, page, { platformId, browser: externalBrowser, browserProcess, external: true, identityCdp });
-    externalBrowser.on('disconnected', () => sessions.delete(platformId));
+    checkCreation();
+    const session = createSession(context, page, { platformId, userId: platform.user_id, ownerSessionId: desktopIdentity?.sessionId, browser: externalBrowser, browserProcess, profileDirectory, external: true, identityCdp, desktop, operationSignal });
+    externalBrowser.on('disconnected', () => { if (sessions.get(platformId) === session) closePlatformSession(platformId, { persist: false }).catch(() => {}); });
     sessions.set(platformId, session);
     return session;
   }
   const state = savedStorageState(platformId);
-  const context = await (await ensureBrowser()).newContext({ locale: 'zh-CN', timezoneId: businessTimezone, viewport: { width: remoteBrowserWidth, height: remoteBrowserHeight }, ...(state ? { storageState: state } : {}) });
+  ownedBrowser = await chromium.launch(browserOptions(desktop));
+  const context = await ownedBrowser.newContext({ locale: 'zh-CN', timezoneId: businessTimezone, viewport: { width: remoteBrowserWidth, height: remoteBrowserHeight }, ...(state ? { storageState: state } : {}) });
   const page = await context.newPage();
-  const session = createSession(context, page, { platformId });
+  checkCreation();
+  const session = createSession(context, page, { platformId, userId: platform.user_id, ownerSessionId: desktopIdentity?.sessionId, browser: ownedBrowser, desktop, operationSignal });
+  ownedBrowser.on('disconnected', () => { if (sessions.get(platformId) === session) closePlatformSession(platformId, { persist: false }).catch(() => {}); });
   sessions.set(platformId, session);
   return session;
+  } catch (error) {
+    await ownedBrowser?.close().catch(() => {});
+    await stopBrowserProcess(ownedProcess);
+    await removeBrowserProfile(ownedProfile).catch(() => {});
+    await remoteDesktops.release(platformId);
+    throw error;
+  }
 }
 
-async function closePlatformSession(platformId, { persist = true } = {}) {
+function closePlatformSession(platformId, options) {
+  if (closingPlatformSessions.has(platformId)) return closingPlatformSessions.get(platformId);
+  const pending = disposePlatformSession(platformId, options).finally(() => { if (closingPlatformSessions.get(platformId) === pending) closingPlatformSessions.delete(platformId); });
+  closingPlatformSessions.set(platformId, pending);
+  return pending;
+}
+
+async function disposePlatformSession(platformId, { persist = true } = {}) {
   const session = sessions.get(platformId);
-  if (!session) return;
+  if (!session) { await remoteDesktops.release(platformId); return; }
   sessions.delete(platformId);
   if (session.loginTimeout) clearTimeout(session.loginTimeout);
   if (persist && session.context && !session.page?.isClosed()) {
@@ -662,25 +704,26 @@ async function closePlatformSession(platformId, { persist = true } = {}) {
     if (session.identityCdp) await session.identityCdp.detach().catch(() => {});
     await session.context.close().catch(() => {});
     await session.browser?.close().catch(() => {});
-    if (session.browserProcess?.exitCode === null && !session.browserProcess.killed) {
-      session.browserProcess.kill('SIGTERM');
-      await new Promise((resolve) => setTimeout(resolve, 1_000));
-      if (session.browserProcess.exitCode === null) session.browserProcess.kill('SIGKILL');
-    }
-    return;
+    await stopBrowserProcess(session.browserProcess);
+  } else {
+    await session.context.close().catch(() => {});
+    await session.browser?.close().catch(() => {});
   }
-  await session.context.close().catch(() => {});
-  if (![...sessions.values()].some((item) => !item.external) && browser?.isConnected()) {
-    await browser.close().catch(() => {});
-  }
+  await removeBrowserProfile(session.profileDirectory).catch(() => {});
+  await remoteDesktops.release(platformId);
 }
 
-async function withTransientPlatformSession(platformId, task) {
+async function withTransientPlatformSession(platformId, task, { signal } = {}) {
+  signal?.throwIfAborted();
   if (sessions.get(platformId)?.mode === 'login') throw new Error('该平台正在等待登录，请完成登录或关闭登录窗口后再同步');
-  if (sessions.get(platformId)?.keepAlive) return task();
+  platformOperationSignals.set(platformId, signal);
+  const timeout = setTimeout(() => { closePlatformSession(platformId).catch(() => {}); }, Number(process.env.BROWSER_OPERATION_TIMEOUT_MS || 5 * 60_000));
+  timeout.unref?.();
   try {
     return await task();
   } finally {
+    clearTimeout(timeout);
+    if (platformOperationSignals.get(platformId) === signal) platformOperationSignals.delete(platformId);
     if (!sessions.get(platformId)?.keepAlive) await closePlatformSession(platformId);
   }
 }
@@ -711,11 +754,13 @@ function platformById(id, userId) {
 function updateDetectedMerchantShopId(platform, merchantShopId) {
   const normalized = String(merchantShopId || '').trim();
   if (!/^\d{6,}$/.test(normalized)) throw new Error('平台店铺 ID 格式异常');
-  const conflict = db.prepare(`SELECT platforms.id, platforms.name, shops.name AS shop_name
+  const conflict = db.prepare(`SELECT platforms.id, platforms.name, shops.name AS shop_name, shops.user_id
     FROM platforms JOIN shops ON shops.id = platforms.shop_id
     WHERE platforms.type = ? AND platforms.merchant_shop_id = ? AND platforms.id <> ? AND platforms.enabled = 1`).get(platform.type, normalized, platform.id);
   if (conflict) {
-    const error = new Error(`该平台店铺已存在：${conflict.shop_name} · ${conflict.name}（平台实例 ${conflict.id}）。请删除重复的平台配置，或使用不同的账号后再登录。`);
+    const error = new Error(conflict.user_id === platform.user_id
+      ? `该平台店铺已存在：${conflict.shop_name} · ${conflict.name}（平台实例 ${conflict.id}）。请关闭重复的平台配置，或使用不同的账号后再登录。`
+      : '该平台店铺已被绑定，请使用其他平台店铺账号');
     error.status = 409;
     throw error;
   }
@@ -733,13 +778,33 @@ function withPlatformLock(platformId, task) {
   });
 }
 
-async function openLogin(platformId) {
+function loginIdentity(request, user = requireUser(request)) {
+  return { userId: user.id, sessionId: sessionHash(requestCookieValue(request, sessionCookieName)) };
+}
+
+function assertLoginOwner(platformId, identity) {
+  const session = sessions.get(platformId);
+  if (!session || session.userId !== identity.userId || session.ownerSessionId !== identity.sessionId) throw Object.assign(new Error('登录窗口不存在或已关闭'), { status: 404 });
+  return session;
+}
+
+async function closeLoginOwner(identity) {
+  const ids = [...sessions].filter(([, session]) => session.userId === identity.userId && session.ownerSessionId === identity.sessionId).map(([id]) => id);
+  await Promise.all(ids.map((id) => closePlatformSession(id)));
+  await remoteDesktops.releaseUser(identity.userId, identity.sessionId);
+}
+
+async function openLogin(platformId, identity) {
   return withBrowserOperation(() => withPlatformLock(platformId, async () => {
     const platform = platformById(platformId);
-    const session = await sessionFor(platformId);
+    const current = sessions.get(platformId);
+    if (current?.mode === 'login' && current.ownerSessionId !== identity.sessionId) throw Object.assign(new Error('该平台已在另一登录会话中打开，请先关闭原窗口'), { status: 409 });
+    if (current && current.mode !== 'login') await closePlatformSession(platformId);
+    const session = await sessionFor(platformId, identity);
+    session.ownerSessionId = identity.sessionId;
     renewLoginLease(platformId, session);
     const target = platform.type === 'meituan_waimai' ? meituanLoginUrl : platform.type === 'jd_dada' ? jdHomeUrl : loginUrl;
-    // noVNC 共享同一个 X 桌面，切换平台时必须将目标页面置前，避免显示上一个平台的窗口。
+    // 每个平台使用独立桌面，窗口操作只影响本次登录租约。
     await session.page.bringToFront();
     try {
       await session.page.goto(target, { waitUntil: 'domcontentloaded', timeout: 45_000 });
@@ -748,14 +813,22 @@ async function openLogin(platformId) {
       throw error;
     }
     await session.page.bringToFront();
+    const owner = db.prepare('SELECT 1 FROM user_sessions WHERE token_hash = ? AND julianday(expires_at) > julianday(?)').get(identity.sessionId, new Date().toISOString());
+    if (!owner) { await closePlatformSession(platformId); throw Object.assign(new Error('请先登录'), { status: 401 }); }
     if (process.env.REMOTE_DESKTOP !== 'true') await hideBrowserWindow(session.page);
-  }));
+    return { remoteDesktopUrl: session.desktop?.desktopUrl || '' };
+  }), { priority: 5 });
 }
 
-async function remoteLoginState(platformId) {
+async function remoteLoginState(platformId, identity) {
   const platform = platformById(platformId);
   const session = sessions.get(platformId);
   if (!session?.page || session.page.isClosed()) throw new Error('登录窗口尚未打开');
+  if (identity) {
+    assertLoginOwner(platformId, identity);
+    renewLoginLease(platformId, session);
+    if (remoteDesktops.enabled && !remoteDesktops.renew(platformId, identity)) throw Object.assign(new Error('远程登录窗口已过期，请重新打开'), { status: 404 });
+  }
   const metrics = await session.page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight, devicePixelRatio: window.devicePixelRatio }));
   const image = process.env.REMOTE_DESKTOP === 'true' ? undefined : await session.page.screenshot({ type: 'png' });
   const cookies = await session.context.cookies();
@@ -964,7 +1037,7 @@ async function queryTaobaoSettlement(platform, range, auth, settleStatus) {
     referer: billUrl, 'x-agw-biz-context': `currentShopId=${currentPlatform.merchant_shop_id}`,
   };
   if (auth.ksid) headers.ksid = auth.ksid;
-  const response = await fetch(queryUrl, {
+  const response = await fetchWithTimeout(queryUrl, {
     method: 'POST', headers,
     body: JSON.stringify({ params: [{
       shopId: Number(currentPlatform.merchant_shop_id), settleStatus, pageNo: 1, pageSize: 10,
@@ -1075,6 +1148,18 @@ function reviewString(value) {
   return value === undefined || value === null ? '' : String(value).trim();
 }
 
+function reviewBoolean(value) {
+  if (typeof value === 'boolean') return value;
+  if (value === 1 || value === '1') return true;
+  if (value === 0 || value === '0') return false;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true') return true;
+    if (normalized === 'false') return false;
+  }
+  return undefined;
+}
+
 function nestedValue(value, keys, depth = 0) {
   if (!value || typeof value !== 'object' || depth > 5) return undefined;
   for (const key of keys) if (value[key] !== undefined && value[key] !== null) return value[key];
@@ -1137,11 +1222,26 @@ function taobaoReviewPayloadShape(payload) {
 }
 
 function taobaoReviewHasMore(payload, itemCount, pageSize) {
-  const value = nestedValue(payload, ['hasNext', 'hasMore', 'hasNextPage']);
-  if (typeof value === 'boolean') return value;
-  if (value === 0 || value === '0' || value === 'false') return false;
-  if (value === 1 || value === '1' || value === 'true') return true;
+  const value = reviewBoolean(nestedValue(payload, ['hasNext', 'hasMore', 'hasNextPage']));
+  if (value !== undefined) return value;
   return itemCount >= pageSize;
+}
+
+function taobaoReviewEmpty(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  if (Array.isArray(payload)) return payload.length === 0;
+  const collectionNames = /^(?:data|result|list|items|records|rates|ratings|comments|rateResults?|rateResultList|rateList|shopRatings|resultList)$/i;
+  function visit(value, depth = 0) {
+    if (!value || typeof value !== 'object' || depth > 8) return false;
+    for (const [key, item] of Object.entries(value)) {
+      if (collectionNames.test(key) && Array.isArray(item)) return item.length === 0;
+      if (!Array.isArray(item) && visit(item, depth + 1)) return true;
+    }
+    return false;
+  }
+  if (visit(payload)) return true;
+  const total = nestedValue(payload, ['totalCount', 'total', 'totalNum']);
+  return total !== null && total !== undefined && total !== '' && Number(total) === 0;
 }
 
 function normalizedTaobaoAppealStatus(item) {
@@ -1155,10 +1255,10 @@ function normalizedTaobaoAppealStatus(item) {
   const resolved = Number(intercept.status) === 9
     || /申诉成功|评分不计入|不计入总分|已拦截|已删除/.test(statusText);
   if (resolved) return { status: 'platform_resolved', reason: statusText || '平台已处理该评价' };
-  if (item.appealed === true || /审核中|处理中|申诉中|补充材料/.test(statusText)) {
+  if (reviewBoolean(item.appealed ?? order?.appealed) === true || /审核中|处理中|申诉中|补充材料/.test(statusText)) {
     return { status: 'platform_pending', reason: statusText || '平台申诉处理中' };
   }
-  if (item.canAppeal === true || order?.canAppeal === true) return { status: 'eligible', reason: '平台当前允许申诉' };
+  if (reviewBoolean(item.canAppeal ?? order?.canAppeal) === true) return { status: 'eligible', reason: '平台当前允许申诉' };
   return { status: 'needs_verification', reason: statusText || '平台未明确返回可申诉状态' };
 }
 
@@ -1181,10 +1281,10 @@ function normalizeTaobaoReview(item, platform) {
     itemNames: Array.isArray(itemNames) ? itemNames : [itemNames].filter(Boolean),
     orderCreatedAt: reviewString(item.orderCreatedAt ?? order.orderCreatedAt) || null,
     ratingAt: reviewString(item.ratingAt ?? order.ratingAt) || null,
-    replied: Boolean(item.replied ?? order.replied),
+    replied: reviewBoolean(item.replied ?? order.replied) ?? false,
     replyContent: reviewString(item.replyContent ?? order.replyContent) || null,
-    canAppeal: item.canAppeal ?? order.canAppeal,
-    appealed: item.appealed ?? order.appealed,
+    canAppeal: reviewBoolean(item.canAppeal ?? order.canAppeal),
+    appealed: reviewBoolean(item.appealed ?? order.appealed),
     appealStatus: reviewString(item.appealStatus ?? order.appealStatus) || null,
     interceptStatus: item.interceptStatus ?? order.interceptStatus ?? null,
     platformStatus: appeal.status,
@@ -1203,12 +1303,15 @@ async function taobaoReviewPage(page, payload) {
         headers: { accept: 'application/json, text/plain, */*', 'content-type': 'application/json' },
         body: JSON.stringify(requestPayload), signal: controller.signal,
       });
-      const body = await response.json().catch(() => ({}));
+      let body;
+      try { body = await response.json(); }
+      catch { return { status: response.status, parseError: true }; }
       return { status: response.status, body };
     } catch (error) { return { error: error instanceof Error ? error.message : String(error) }; }
     finally { clearTimeout(timeout); }
   }, { url: taobaoRatingQueryUrl, requestPayload: payload });
   if (result.error) throw new Error(`淘宝闪购评价请求失败：${result.error}（页面：${page.url()}）`);
+  if (result.parseError) throw new Error('淘宝闪购评价接口返回了无法解析的响应，请确认登录状态后重试');
   if (result.status < 200 || result.status >= 300 || result.body?.success === false || (result.body?.code !== undefined && Number(result.body.code) !== 0)) {
     throw new Error(result.body?.resultMsg || result.body?.resultMessage || result.body?.message || `淘宝闪购评价接口请求失败（HTTP ${result.status}）`);
   }
@@ -1218,12 +1321,13 @@ async function taobaoReviewPage(page, payload) {
   let body = result.body;
   if (body?.data?.url) {
     const dataUrl = new URL(body.data.url);
-    if (!/(^|\.)ele\.me$|(^|\.)aliyuncs\.com$|(^|\.)taobao\.com$/.test(dataUrl.hostname)) throw new Error('淘宝闪购评价数据地址异常');
+    if (dataUrl.protocol !== 'https:' || dataUrl.username || dataUrl.password || !/(^|\.)ele\.me$|(^|\.)aliyuncs\.com$|(^|\.)taobao\.com$/.test(dataUrl.hostname)) throw new Error('淘宝闪购评价数据地址异常');
     const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 15_000);
     try {
       const dataResponse = await fetch(dataUrl, { headers: { accept: 'application/json, text/plain, */*' }, signal: controller.signal });
-      body = await dataResponse.json().catch(() => ({}));
       if (!dataResponse.ok) throw new Error(`淘宝闪购评价数据读取失败（HTTP ${dataResponse.status}）`);
+      try { body = await dataResponse.json(); }
+      catch { throw new Error('淘宝闪购评价临时数据不是有效 JSON，请稍后重试'); }
     } catch (error) {
       if (error?.name === 'AbortError') throw new Error('淘宝闪购评价临时数据读取超时，请稍后重试');
       throw error;
@@ -1285,30 +1389,45 @@ async function syncTaobaoReviews(platformId, { startDate, endDate, maxPages } = 
       if (!session.page.url().startsWith('https://melody.shop.ele.me/')) throw new Error(`淘宝闪购评价页面打开失败：${error.message}`);
     }
     if (session.page.url().includes('/login')) throw new Error('淘宝闪购登录态已失效，请重新登录');
-    const pageSize = 20; const lowRatings = []; const payloadShapes = []; let fetched = 0; let hasMore = true; let currentPage = 1;
+    const pageSize = 20; const lowRatings = new Map();
+    let fetched = 0; let created = 0; let hasMore = true; let currentPage = 1; let completedPages = 0; let failure;
     while (hasMore && currentPage <= pages) {
-      const body = await taobaoReviewPage(session.page, {
-        service: 'ShopRatingService', method: 'getRateResult', params: { rateQuery: {
-          shopIds: [String(platform.merchant_shop_id)], startTime: `${start}T00:00:00`, endTime: `${end}T23:59:59`,
-          rateType: 'ALL', rateSourceType: 'ELEME', rateContentType: 'ALL', currentPage,
-          offset: (currentPage - 1) * pageSize, limit: pageSize,
-        } },
-      });
-      const records = taobaoReviewItems(body);
-      if (!records.length) payloadShapes.push(taobaoReviewPayloadShape(body));
-      fetched += records.length;
-      lowRatings.push(...records.map((record) => normalizeTaobaoReview(record, platform)).filter((record) => record && record.rating < 5));
-      hasMore = taobaoReviewHasMore(body, records.length, pageSize);
-      if (records.length === 0) break;
-      currentPage += 1;
+      try {
+        const body = await taobaoReviewPage(session.page, {
+          service: 'ShopRatingService', method: 'getRateResult', params: { rateQuery: {
+            shopIds: [String(platform.merchant_shop_id)], startTime: `${start}T00:00:00`, endTime: `${end}T23:59:59`,
+            rateType: 'ALL', rateSourceType: 'ELEME', rateContentType: 'ALL', currentPage,
+            offset: (currentPage - 1) * pageSize, limit: pageSize,
+          } },
+        });
+        const records = taobaoReviewItems(body);
+        if (!records.length && !taobaoReviewEmpty(body)) throw new Error('淘宝闪购评价响应结构无法识别，已停止同步，请稍后重试');
+        const nextPage = taobaoReviewHasMore(body, records.length, pageSize);
+        if (!records.length && nextPage) throw new Error('淘宝闪购评价分页状态异常：空页仍标记有后续记录，请重试');
+        const pageRatings = records.map((record) => normalizeTaobaoReview(record, platform)).filter((record) => record && record.rating < 5);
+        // 按成功页保存；后续网络失败不会丢失已经抓取的评价，也不会覆盖本地申诉状态。
+        created += saveTaobaoReviews(platform, pageRatings);
+        pageRatings.forEach((record) => lowRatings.set(record.platformReviewId, record));
+        fetched += records.length;
+        completedPages += 1;
+        hasMore = nextPage;
+        currentPage += 1;
+      } catch (error) {
+        if (!completedPages) throw error;
+        failure = { failurePage: currentPage, error: readableError(error) };
+        break;
+      }
     }
-    await saveStorageState(platform.id, session.context);
-    const created = saveTaobaoReviews(platform, lowRatings);
-    const statusCounts = lowRatings.reduce((counts, item) => ({ ...counts, [item.platformStatus]: (counts[item.platformStatus] || 0) + 1 }), {});
-    savePlatformAuthStatus(platform.id, 'ok', { cookieCount: storedAuthorizationSummary(platform).cookieCount, source: 'review-sync' });
-    return { platformId: platform.id, fetched, matched: lowRatings.length, created, updated: lowRatings.length - created,
-      pages: currentPage - (hasMore ? 1 : 0), reachedPageLimit: hasMore, statusCounts,
-      ...(payloadShapes.length ? { diagnostics: payloadShapes } : {}) };
+    try { await saveStorageState(platform.id, session.context); }
+    catch (error) {
+      failure ||= { error: `评价已保存，但登录会话保存失败：${readableError(error)}` };
+    }
+    const statusCounts = [...lowRatings.values()].reduce((counts, item) => ({ ...counts, [item.platformStatus]: (counts[item.platformStatus] || 0) + 1 }), {});
+    const reachedPageLimit = !failure && hasMore && completedPages >= pages;
+    if (failure && isAuthenticationError(failure.error)) savePlatformAuthStatus(platform.id, 'expired', { message: failure.error, source: 'review-sync' });
+    else if (!failure) savePlatformAuthStatus(platform.id, 'ok', { cookieCount: storedAuthorizationSummary(platform).cookieCount, source: 'review-sync' });
+    return { platformId: platform.id, fetched, matched: lowRatings.size, created, updated: lowRatings.size - created,
+      pages: completedPages, reachedPageLimit, incomplete: Boolean(failure || reachedPageLimit), statusCounts, ...failure };
   })));
 }
 
@@ -1394,7 +1513,7 @@ function jdOverviewMetric(payload, code) {
   const values = jdNumericCandidates(node.value);
   if (values.length) return { ...values[0], path: `${code}.value.${values[0].path}` };
   const scalar = typeof node.value === 'number' ? node.value : Number.parseFloat(String(node.value || '').replaceAll(',', ''));
-  return { key: 'value', path: `${code}.value`, value: Number.isFinite(scalar) ? scalar : 0 };
+  return Number.isFinite(scalar) ? { key: 'value', path: `${code}.value`, value: scalar } : undefined;
 }
 
 function jdOverviewAmount(payload) {
@@ -1409,7 +1528,7 @@ function jdMoneyText(value) {
 function jdTodayPerformance(date, overview) {
   const candidate = jdOverviewAmount(overview);
   const order = jdOverviewMetric(overview, 'valid_ord_cnt');
-  const recordCount = Number(order?.value || 0);
+  const recordCount = order?.value === undefined ? undefined : Number(order.value);
   if (!candidate) throw new Error('京东秒送最新版首页经营概览数据不完整');
   // 当前口径：京东当天财务待结算与首页今日预计收入一致；不再依赖已下线/不稳定的今日实时订单接口。
   const pending = candidate.value;
@@ -1418,7 +1537,8 @@ function jdTodayPerformance(date, overview) {
     recordCount, expectedIncome: candidate.value.toFixed(2), actualIncome: undefined, pendingIncome: pending.toFixed(2),
     averageOrderValue: recordCount ? candidate.value / recordCount : undefined,
     list: [],
-    payload: { metricSource: 'jd-home-overview', overview },
+    pendingIncomeEstimated: true,
+    payload: { metricSource: 'jd-home-overview', pendingIncomeEstimated: true, overview },
   };
 }
 
@@ -1449,7 +1569,7 @@ async function jdDailyOverview(platform, date) {
     const cookies = await session.context.cookies();
     const cookie = cookies.filter(({ domain }) => /(^|\.)jddj\.com$|(^|\.)jd\.com$/.test(domain))
       .map(({ name, value }) => `${name}=${value}`).join('; ');
-    const response = await fetch(jdDailyQueryUrl, {
+    const response = await fetchWithTimeout(jdDailyQueryUrl, {
       method: 'POST',
       headers: {
         accept: 'application/json, text/plain, */*', 'content-type': 'application/json',
@@ -1481,7 +1601,7 @@ function jdPerformance(date, payload, source, record = payload) {
     throw new Error(`京东秒送${source}响应未识别到收入字段：${shape}`);
   }
   const order = source === 'realOverview' ? jdOverviewMetric(payload, 'valid_ord_cnt') : jdNumericCandidates(record).find((item) => /^(order(count|num)|order_count|order_num)$/i.test(item.key));
-  const recordCount = Number(order?.value || 0);
+  const recordCount = order?.value === undefined ? undefined : Number(order.value);
   const income = candidate.value.toFixed(2);
   return {
     businessDate: date, settleAmount: income, orderTransAmount: income, otherTransAmount: '0.00', recordCount,
@@ -1603,7 +1723,7 @@ async function meituanIncomeList(session, auth, frame, year, month) {
   if (signedUrl) {
     const cookies = await session.context.cookies();
     const cookie = cookies.filter(({ domain }) => /(^|\.)meituan\.com$/.test(domain)).map(({ name, value }) => `${name}=${value}`).join('; ');
-    const response = await fetch(signedUrl, { headers: { cookie, referer: frame.url(), origin: meituanFinanceOrigin, 'user-agent': 'Mozilla/5.0' } });
+    const response = await fetchWithTimeout(signedUrl, { headers: { cookie, referer: frame.url(), origin: meituanFinanceOrigin, 'user-agent': 'Mozilla/5.0' } });
     const payload = await response.json();
     if (!response.ok || payload.code !== 0) throw new Error(payload.msg || '美团每日收入趋势接口请求失败');
     return { incomeRows: Array.isArray(payload.data) ? payload.data : [], payload };
@@ -1686,6 +1806,7 @@ async function replayMeituanBusinessRequest(session) {
         headers: contentType ? { 'content-type': contentType } : undefined,
         credentials: 'include',
         cache: 'no-store',
+        signal: AbortSignal.timeout(20_000),
       });
       const text = await response.text();
       let payload;
@@ -1838,49 +1959,50 @@ const adapters = {
   jd_dada: { query: queryJdDada, queryRange: queryJdDadaRange },
 };
 
-function savePerformance(platformId, performance) {
-  db.prepare(`
-    INSERT INTO performances (platform_id, business_date, settle_amount, order_trans_amount, other_trans_amount, record_count, expected_income, actual_income, pending_income, average_order_value, order_count_available, payload_json, queried_at)
-    VALUES (@platformId, @businessDate, @settleAmount, @orderTransAmount, @otherTransAmount, @recordCount, @expectedIncome, @actualIncome, @pendingIncome, @averageOrderValue, @orderCountAvailable, @payloadJson, @queriedAt)
-    ON CONFLICT(platform_id, business_date) DO UPDATE SET
-      settle_amount = excluded.settle_amount, order_trans_amount = excluded.order_trans_amount, other_trans_amount = excluded.other_trans_amount,
-      record_count = excluded.record_count, expected_income = excluded.expected_income, actual_income = excluded.actual_income,
-      pending_income = excluded.pending_income, average_order_value = excluded.average_order_value, order_count_available = excluded.order_count_available, payload_json = excluded.payload_json, queried_at = excluded.queried_at
-  `).run({
-    platformId, ...performance,
-    recordCount: performance.recordCount ?? 0, orderCountAvailable: performance.recordCount === undefined ? 0 : 1,
-    expectedIncome: performance.expectedIncome ?? null, actualIncome: performance.actualIncome ?? null,
-    pendingIncome: performance.pendingIncome ?? null,
-    averageOrderValue: performance.averageOrderValue === undefined ? null : number(performance.averageOrderValue).toFixed(2),
-    payloadJson: JSON.stringify(performance.payload), queriedAt: new Date().toISOString(),
-  });
-}
+const performanceStore = createPerformanceStore(db);
+const dashboardQueries = createDashboardQueries(db);
+const performanceQueries = new Map();
+function savePerformance(platformId, performance) { return performanceStore.save(platformId, performance); }
 
 function readableError(error) {
   const message = String(error?.message || error || '请求失败').split('\nCall log:')[0].trim();
   if (/Navigation to .+ is interrupted by another navigation/i.test(message)) return '页面跳转被其他操作打断，请稍后重试';
   if (/net::ERR_ABORTED/i.test(message)) return '页面加载被中断，请稍后重试';
   if (/Target page, context or browser has been closed/i.test(message)) return '浏览器会话已关闭，请重新登录后再试';
+  if (error?.name === 'TimeoutError' || error?.name === 'AbortError') return '请求已超时或取消，请稍后重试';
   return message;
 }
 
-async function queryAndSave(platformId, date, { trigger = 'manual' } = {}) {
-  return withBrowserOperation(() => withPlatformLock(platformId, () => withTransientPlatformSession(platformId, async () => {
+async function queryAndSave(platformId, date, { trigger = 'manual', signal } = {}) {
+  signal?.throwIfAborted();
+  const queryDate = businessDate(date, beijingToday());
+  const key = `${platformId}:${queryDate}`;
+  if (!signal && performanceQueries.has(key)) return performanceQueries.get(key);
+  const task = withBrowserOperation(() => withPlatformLock(platformId, () => withTransientPlatformSession(platformId, async () => {
     const platform = platformById(platformId);
     const startedAt = Date.now();
     try {
-      const performance = await adapters[platform.type].query(platform, date);
-      savePerformance(platformId, performance);
+      signal?.throwIfAborted();
+      const performance = await adapters[platform.type].query(platform, queryDate);
+      signal?.throwIfAborted();
+      if (performance?.businessDate !== queryDate) throw requestError('平台返回的业绩日期与查询日期不一致');
+      const stored = savePerformance(platformId, performance);
       savePlatformAuthStatus(platformId, 'ok', { cookieCount: storedAuthorizationSummary(platform).cookieCount, source: 'sync' });
-      recordSyncAttempt(platform, trigger, date, startedAt);
-      return performance;
+      recordSyncAttempt(platform, trigger, queryDate, startedAt);
+      return { ...performance, expectedIncome: stored.expected_income ?? undefined, actualIncome: stored.actual_income ?? undefined,
+        pendingIncome: stored.pending_income ?? undefined, recordCount: stored.order_count_available ? stored.record_count : undefined,
+        averageOrderValue: stored.average_order_value ?? undefined };
     } catch (error) {
       const message = readableError(error);
       if (isAuthenticationError(message)) savePlatformAuthStatus(platformId, 'expired', { message, source: 'sync' });
-      recordSyncAttempt(platform, trigger, date, startedAt, error);
+      recordSyncAttempt(platform, trigger, queryDate, startedAt, error);
       throw error;
     }
-  })));
+  }, { signal })), { signal });
+  if (signal) return task;
+  const pending = task.finally(() => { if (performanceQueries.get(key) === pending) performanceQueries.delete(key); });
+  performanceQueries.set(key, pending);
+  return pending;
 }
 
 async function queryAndSaveRange(platformId, startDate, endDate, { trigger = 'history-manual' } = {}) {
@@ -1890,11 +2012,14 @@ async function queryAndSaveRange(platformId, startDate, endDate, { trigger = 'hi
     const startedAt = Date.now();
     try {
       const performances = await adapters[platform.type].queryRange(platform, startDate, endDate);
+      if (!Array.isArray(performances) || performances.some((item) => !dates.includes(item?.businessDate))) throw requestError('平台返回的历史业绩日期超出查询范围');
       const transaction = db.transaction((items) => items.forEach((item) => savePerformance(platformId, item)));
       transaction(performances);
       savePlatformAuthStatus(platformId, 'ok', { cookieCount: storedAuthorizationSummary(platform).cookieCount, source: 'history-sync' });
       recordSyncAttempt(platform, trigger, `${startDate}~${endDate}`, startedAt);
-      return { startDate, endDate, savedCount: performances.length, skippedCount: dates.length - performances.length };
+      const savedDates = new Set(performances.map((item) => item.businessDate));
+      return { startDate, endDate, savedCount: savedDates.size, skippedCount: dates.length - savedDates.size,
+        skippedDates: dates.filter((date) => !savedDates.has(date)) };
     } catch (error) {
       const message = readableError(error);
       if (isAuthenticationError(message)) savePlatformAuthStatus(platformId, 'expired', { message, source: 'history-sync' });
@@ -1905,7 +2030,7 @@ async function queryAndSaveRange(platformId, startDate, endDate, { trigger = 'hi
 }
 
 function storedPerformance(platformId, date) {
-  return db.prepare('SELECT * FROM performances WHERE platform_id = ? AND business_date = ?').get(platformId, date);
+  return performanceStore.get(platformId, date);
 }
 
 function number(value) {
@@ -1919,34 +2044,43 @@ function numeric(value) {
 }
 function money(value) { return number(value).toFixed(2); }
 
+function performanceView(record) {
+  return { ...record, pending_income_estimated: record.metric_source === 'jd-home-overview' };
+}
+
 function dashboard(userId, date) {
-  const queryDate = date || beijingToday();
-  const shops = db.prepare('SELECT * FROM shops WHERE user_id = ? ORDER BY name COLLATE NOCASE').all(userId);
-  const platforms = db.prepare('SELECT platforms.* FROM platforms JOIN shops ON shops.id = platforms.shop_id WHERE shops.user_id = ? ORDER BY platforms.shop_id, platforms.id').all(userId);
-  const performances = db.prepare(`SELECT performances.* FROM performances JOIN platforms ON platforms.id = performances.platform_id
-    JOIN shops ON shops.id = platforms.shop_id WHERE shops.user_id = ? AND performances.business_date = ?`).all(userId, queryDate);
-  const lastJob = db.prepare(`SELECT id, job_type, business_date, status, success_count, failure_count, error_message, started_at, finished_at
-    FROM sync_jobs WHERE user_id = ? ORDER BY id DESC LIMIT 1`).get(userId);
-  const recentJobs = db.prepare(`SELECT id, job_type, business_date, status, success_count, failure_count, error_message, started_at, finished_at
-    FROM sync_jobs WHERE user_id = ? ORDER BY id DESC LIMIT 6`).all(userId);
+  const queryDate = businessDate(date, beijingToday());
+  const shops = dashboardQueries.shops.all(userId);
+  const platforms = dashboardQueries.platforms.all(userId);
+  const performances = dashboardQueries.performances.all(queryDate, userId);
+  const recentJobs = dashboardQueries.recentJobs.all(userId);
+  const lastJob = recentJobs[0];
+  const statusByPlatform = new Map(dashboardQueries.statuses.all(userId).map((status) => [status.platform_id, status]));
+  const platformsByShop = new Map();
+  for (const platform of platforms) {
+    if (!platformsByShop.has(platform.shop_id)) platformsByShop.set(platform.shop_id, []);
+    platformsByShop.get(platform.shop_id).push(platform);
+  }
   const recordByPlatform = new Map(performances.map((record) => [record.platform_id, record]));
   return {
     date: queryDate,
     shops: shops.map((shop) => {
-      const items = platforms.filter((platform) => platform.shop_id === shop.id).map((platform) => {
+      const items = (platformsByShop.get(shop.id) || []).map((platform) => {
         const record = recordByPlatform.get(platform.id);
         const session = sessions.get(platform.id);
         const savedAuthorization = storedAuthorizationSummary(platform);
-        const persistedStatus = platformAuthStatus(platform.id);
-        const authorizationStatus = session?.loginStatus || persistedStatus?.status || (savedAuthorization.ok ? 'saved' : 'expired');
+        const persistedStatus = statusByPlatform.get(platform.id);
+        const genuineFailure = persistedStatus?.status === 'expired' && persistedStatus.source !== 'saved-session-check';
+        const authorizationStatus = session?.loginStatus || (genuineFailure ? 'expired' : savedAuthorization.unknown ? 'checking'
+          : !savedAuthorization.ok ? 'expired' : persistedStatus?.status === 'ok' ? 'ok' : 'saved');
         return {
           ...platform, platformName: platformTypes[platform.type]?.name || platform.type,
           authorized: authorizationStatus === 'ok' || authorizationStatus === 'saved' || Boolean(session?.authorization),
           authorizationStatus, authorizationMessage: persistedStatus?.message,
           authorizationCheckedAt: persistedStatus?.checked_at,
           cookieCount: session?.authorization?.cookieCount || persistedStatus?.cookie_count || savedAuthorization.cookieCount,
-          detectedShopId: session?.detectedShopId || undefined,
-          performance: record && { ...record, list: JSON.parse(record.payload_json).data?.list || JSON.parse(record.payload_json).list || [] },
+          detectedShopId: session?.detectedShopId || (String(platform.merchant_shop_id).startsWith('pending-') ? undefined : platform.merchant_shop_id),
+          performance: record && performanceView(record),
         };
       });
       return {
@@ -1976,18 +2110,12 @@ function decryptOrUndefined(value) {
   try { return decrypt(value); } catch { return undefined; }
 }
 
-function getSetting(key) { return db.prepare('SELECT value FROM settings WHERE key = ?').get(key)?.value; }
-function putSetting(key, value) {
-  db.prepare(`INSERT INTO settings (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`).run(key, encrypt(value));
-}
-
 function dingTalkConfig(userId) {
   const settings = userId ? userSettings(userId) : undefined;
   // 环境变量必须作为同一台机器人的完整配置使用，避免拿页面中另一台机器人的密钥签名。
   if (process.env.DINGTALK_WEBHOOK_TOKEN) return { token: process.env.DINGTALK_WEBHOOK_TOKEN, secret: process.env.DINGTALK_WEBHOOK_SECRET || undefined };
-  const token = decryptOrUndefined(settings?.dingtalk_token) || decryptOrUndefined(getSetting('dingtalk_token'));
-  const secret = decryptOrUndefined(settings?.dingtalk_secret) || decryptOrUndefined(getSetting('dingtalk_secret'));
+  const token = decryptOrUndefined(settings?.dingtalk_token);
+  const secret = decryptOrUndefined(settings?.dingtalk_secret);
   return { token, secret };
 }
 
@@ -2027,7 +2155,7 @@ function averageSummary(rows) {
 function performanceSummaryLines(rows, prefix = '', includeAverage = false) {
   const lines = [
     `${prefix}预计收入：${metricSummary(rows, 'expectedIncome', (value) => `¥${money(value)}`)}`,
-    `${prefix}财务待结算：${metricSummary(rows, 'pendingIncome', (value) => `¥${money(value)}`)}`,
+    `${prefix}财务待结算${rows.some((row) => row.pendingIncomeEstimated) ? '（含预计值）' : ''}：${metricSummary(rows, 'pendingIncome', (value) => `¥${money(value)}`)}`,
     `${prefix}有效订单：${metricSummary(rows, 'recordCount', (value) => `${value} 单`)}`,
   ];
   if (includeAverage) lines.push(`${prefix}综合客单价：${averageSummary(rows)}`);
@@ -2051,7 +2179,7 @@ function formatDingTalkContent(title, rows, failures = []) {
       '',
       `### ${row.platformName} · ${row.platformShopName}`,
       `- **预计收入**：${numeric(row.expectedIncome) === undefined ? '暂未提供' : `¥${money(row.expectedIncome)}`}`,
-      `- **财务待结算**：${numeric(row.pendingIncome) === undefined ? '暂未提供' : `¥${money(row.pendingIncome)}`}`,
+      `- **财务待结算${row.pendingIncomeEstimated ? '（预计）' : ''}**：${numeric(row.pendingIncome) === undefined ? '暂未提供' : `¥${money(row.pendingIncome)}`}`,
       `- **有效订单**：${numeric(row.recordCount) === undefined ? '暂未提供' : `${numeric(row.recordCount)} 单`}`,
       `- **客单价**：${numeric(row.averageOrderValue) === undefined ? '暂未提供' : `¥${money(row.averageOrderValue)}`}`,
     ]),
@@ -2067,18 +2195,20 @@ function formatDingTalkContent(title, rows, failures = []) {
   return content;
 }
 
-async function pushDingTalk(userId, title, rows, failures = []) {
+async function pushDingTalk(userId, title, rows, failures = [], { signal } = {}) {
+  signal?.throwIfAborted();
   const { token, secret } = dingTalkConfig(userId);
   if (!token) throw new Error('请先配置钉钉 Webhook Token');
   const content = formatDingTalkContent(title, rows, failures);
-  const response = await fetch(dingTalkWebhookUrl(token, secret), {
+  const response = await fetchWithTimeout(dingTalkWebhookUrl(token, secret), {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ msgtype: 'markdown', markdown: { title: `店务通业绩日报 · ${title}`, text: content } }),
-  });
+    signal,
+  }, 15_000);
   const result = await response.json();
   if (!response.ok || result.errcode !== 0) throw new Error(result.errmsg || '钉钉推送失败');
 }
 
-async function pushDingTalkByShop(userId, title, rows, failures = []) {
+async function pushDingTalkByShop(userId, title, rows, failures = [], { signal } = {}) {
   const groups = new Map();
   const groupFor = (shopName) => {
     const name = shopName || '未命名门店';
@@ -2090,9 +2220,11 @@ async function pushDingTalkByShop(userId, title, rows, failures = []) {
 
   const errors = [];
   for (const [shopName, group] of groups) {
+    signal?.throwIfAborted();
     try {
-      await pushDingTalk(userId, `${shopName} · ${title}`, group.rows, group.failures);
+      await pushDingTalk(userId, `${shopName} · ${title}`, group.rows, group.failures, { signal });
     } catch (error) {
+      signal?.throwIfAborted();
       errors.push(`${shopName}：${readableError(error)}`);
     }
   }
@@ -2100,10 +2232,27 @@ async function pushDingTalkByShop(userId, title, rows, failures = []) {
 }
 
 async function performanceForPush(platform, date, { refresh = true, trigger = 'manual' } = {}) {
+  date = businessDate(date, beijingToday());
   if (refresh) return queryAndSave(platform.id, date, { trigger });
   const record = storedPerformance(platform.id, date);
   if (!record) throw new Error(`${date} 尚无已同步业绩，请先同步或勾选“先刷新数据再推送”`);
   return record;
+}
+
+async function collectManualPush(platforms, date, refresh) {
+  const rows = [];
+  const failures = [];
+  for (const platform of platforms) {
+    try { rows.push(performancePushRow(platform, await performanceForPush(platform, date, { refresh }))); }
+    catch (error) { failures.push({ name: `${platform.shop_name} · ${platform.name}`, shopName: platform.shop_name, error: readableError(error) }); }
+  }
+  if (!rows.length) throw requestError(failures.length ? `所选平台均未取得业绩：${failures.map((item) => item.error).join('；')}` : '未找到可推送的平台店铺');
+  return { rows, failures };
+}
+
+function pushResponse(response, result) {
+  if (!result.failures.length) return response.writeHead(204).end();
+  return json(response, { status: 'partial', successCount: result.rows.length, failureCount: result.failures.length, failures: result.failures });
 }
 
 function performancePushRow(platform, record) {
@@ -2120,7 +2269,8 @@ function performancePushRow(platform, record) {
     expectedIncome,
     actualIncome: record.actual_income ?? record.actualIncome,
     pendingIncome: record.pending_income ?? record.pendingIncome,
-    averageOrderValue: storedAverage ?? (recordCount ? Number((number(expectedIncome) / Number(recordCount)).toFixed(2)) : undefined),
+    pendingIncomeEstimated: Boolean(record.pending_income_estimated || record.pendingIncomeEstimated || record.metric_source === 'jd-home-overview' || record.payload?.metricSource === 'jd-home-overview'),
+    averageOrderValue: storedAverage ?? (recordCount && numeric(expectedIncome) !== undefined ? Number((number(expectedIncome) / Number(recordCount)).toFixed(2)) : undefined),
     orderTransAmount: record.order_trans_amount ?? record.orderTransAmount,
   };
 }
@@ -2130,10 +2280,12 @@ async function checkPlatformAuthorization(platformId) {
   const stored = storedAuthorizationSummary(platform);
   const previous = platformAuthStatus(platformId);
   // 看板轮询只检查本地保存会话的完整性；真实可用性由同步前的请求验证，避免频繁打开商家浏览器。
-  const status = !stored.ok ? 'expired' : previous?.status === 'expired' ? 'expired' : previous?.status === 'ok' ? 'ok' : 'saved';
+  const genuineFailure = previous?.status === 'expired' && previous.source !== 'saved-session-check';
+  const status = genuineFailure ? 'expired' : stored.unknown ? 'checking' : !stored.ok ? 'expired' : previous?.status === 'ok' ? 'ok' : 'saved';
   const error = status === 'expired' ? (previous?.message || '未找到可用的已保存登录会话，请重新登录') : undefined;
-  savePlatformAuthStatus(platformId, status, { message: error, cookieCount: stored.cookieCount, source: 'saved-session-check' });
-  return { ok: status !== 'expired', status, platform, cookieCount: stored.cookieCount, error, checkedAt: new Date().toISOString() };
+  if (!genuineFailure) savePlatformAuthStatus(platformId, status, { message: error, cookieCount: stored.cookieCount, source: 'saved-session-check' });
+  return { ok: status === 'ok' || status === 'saved', status, platform, cookieCount: stored.cookieCount, error,
+    checkedAt: genuineFailure ? previous.checked_at : new Date().toISOString() };
 }
 
 function userPlatforms(userId) {
@@ -2141,15 +2293,18 @@ function userPlatforms(userId) {
     JOIN shops ON shops.id = platforms.shop_id WHERE shops.user_id = ? AND platforms.enabled = 1 ORDER BY shops.id, platforms.id`).all(userId);
 }
 
-async function collectUserPerformances(userId, date, { forceQuery = false, trigger = 'scheduled' } = {}) {
+async function collectUserPerformances(userId, date, { forceQuery = false, trigger = 'scheduled', signal } = {}) {
   const rows = [];
   const failures = [];
   for (const platform of userPlatforms(userId)) {
+    signal?.throwIfAborted();
     const label = `${platform.shop_name} · ${platform.name}`;
     try {
-      const record = forceQuery ? await queryAndSave(platform.id, date, { trigger }) : await performanceForPush(platform, date, { trigger });
+      const record = forceQuery ? await queryAndSave(platform.id, date, { trigger, signal }) : await performanceForPush(platform, date, { trigger, signal });
+      signal?.throwIfAborted();
       rows.push(performancePushRow(platform, record));
     } catch (error) {
+      signal?.throwIfAborted();
       const message = readableError(error);
       if (/尚未登录|登录态已失效|未获取到.*会话|会话 Cookie/i.test(message)) {
         const session = sessions.get(platform.id);
@@ -2162,7 +2317,7 @@ async function collectUserPerformances(userId, date, { forceQuery = false, trigg
 }
 
 function beijingClock() {
-  const parts = new Intl.DateTimeFormat('en', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false })
+  const parts = new Intl.DateTimeFormat('en', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
     .formatToParts(new Date()).reduce((all, part) => ({ ...all, [part.type]: part.value }), {});
   return { date: `${parts.year}-${parts.month}-${parts.day}`, time: `${parts.hour}:${parts.minute}` };
 }
@@ -2186,55 +2341,36 @@ function isSyncSlot(now, settings) {
   return (current - start) % interval === 0;
 }
 
-async function executeScheduledJob(user, jobType, businessDate, jobId) {
+async function executeScheduledJob(user, jobType, businessDate, jobId, { signal } = {}) {
+  const closing = [];
+  const cancelBrowserWork = () => { for (const [id, session] of sessions) if (session.userId === user.id && session.operationSignal === signal && session.mode !== 'login') closing.push(closePlatformSession(id).catch(() => {})); };
+  signal?.throwIfAborted();
+  signal?.addEventListener('abort', cancelBrowserWork, { once: true });
   try {
-    const result = await collectUserPerformances(user.id, businessDate, { forceQuery: true, trigger: jobType });
-    if (jobType.startsWith('daily_push')) await pushDingTalkByShop(user.id, businessDate, result.rows, result.failures);
-    db.prepare(`UPDATE sync_jobs SET status = ?, success_count = ?, failure_count = ?, error_message = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ?`)
-      .run(result.failures.length ? 'partial' : 'success', result.rows.length, result.failures.length, result.failures.map((item) => `${item.name}: ${item.error}`).join('\n') || null, jobId);
+    const result = await collectUserPerformances(user.id, businessDate, { forceQuery: true, trigger: jobType, signal });
+    signal?.throwIfAborted();
+    if (jobType.startsWith('daily_push')) await pushDingTalkByShop(user.id, businessDate, result.rows, result.failures, { signal });
     return result;
-  } catch (error) {
-    db.prepare(`UPDATE sync_jobs SET status = 'failed', error_message = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ?`)
-      .run(readableError(error), jobId);
-    throw error;
-  }
+  } finally { signal?.removeEventListener('abort', cancelBrowserWork); await Promise.all(closing); }
 }
 
+const scheduler = createTaskScheduler({ db, execute: executeScheduledJob, getUserSettings: userSettings, clock: beijingClock, formatError: readableError });
+
 async function runScheduledJob(user, jobType, businessDate) {
-  const claimed = db.prepare(`INSERT OR IGNORE INTO sync_jobs (user_id, job_type, business_date, status)
-    VALUES (?, ?, ?, 'running')`).run(user.id, jobType, businessDate);
-  if (!claimed.changes) return { skipped: true };
-  return executeScheduledJob(user, jobType, businessDate, claimed.lastInsertRowid);
+  return scheduler.enqueue(user, jobType, businessDate);
 }
 
 async function retryScheduledJob(user, jobId) {
-  const job = db.prepare('SELECT * FROM sync_jobs WHERE id = ? AND user_id = ?').get(jobId, user.id);
-  if (!job) { const error = new Error('任务不存在'); error.status = 404; throw error; }
-  if (job.status === 'running') throw new Error('任务正在执行，请稍后查看结果');
-  db.prepare(`UPDATE sync_jobs SET status = 'running', success_count = 0, failure_count = 0, error_message = NULL,
-    started_at = CURRENT_TIMESTAMP, finished_at = NULL WHERE id = ?`).run(job.id);
-  return executeScheduledJob(user, job.job_type, job.business_date, job.id);
+  return scheduler.retry(user, jobId);
 }
 
-let schedulerRunning = false;
 async function runScheduler() {
-  if (schedulerRunning) return;
-  schedulerRunning = true;
+  if (process.env.SCHEDULER_ENABLED === 'false' || shuttingDown) return;
   try {
-    const now = beijingClock();
-    const users = db.prepare('SELECT * FROM users WHERE enabled = 1').all();
-    for (const user of users) {
-      const settings = userSettings(user.id);
-      const pushTimes = String(settings.push_times || settings.push_time || '14:00,22:30').split(',').map((time) => time.trim()).filter(Boolean);
-      // 推送任务内部会先强制查询全部平台，再发送通知，确保推送使用最新数据。
-      if (settings.push_enabled && pushTimes.includes(now.time)) await runScheduledJob(user, `daily_push_${now.time}`, now.date);
-      if (settings.sync_enabled && isSyncSlot(now, settings)) {
-        await runScheduledJob(user, `interval_sync_${now.time}`, now.date);
-      }
-    }
+    scheduler.scan();
   } catch (error) {
     console.error(`定时任务扫描失败：${error.message || error}`);
-  } finally { schedulerRunning = false; }
+  }
 }
 
 const contentTypes = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'application/javascript; charset=utf-8' };
@@ -2250,8 +2386,7 @@ async function serveStatic(pathname, response) {
 }
 
 async function bodyOf(request) {
-  let body = ''; for await (const chunk of request) body += chunk;
-  return body ? JSON.parse(body) : {};
+  return readJsonBody(request);
 }
 function idFrom(pathname, pattern) { return Number(pathname.match(pattern)?.[1]); }
 function json(response, payload, status = 200) {
@@ -2259,24 +2394,30 @@ function json(response, payload, status = 200) {
   response.end(JSON.stringify(payload));
 }
 
-const vncTarget = { host: '127.0.0.1', port: 6080 };
+function vncTarget(request, url) {
+  const user = requireUser(request);
+  if (!isTrustedOrigin(request)) throw Object.assign(new Error('请求来源不受信任'), { status: 403 });
+  return remoteDesktops.resolve(url.pathname, loginIdentity(request, user));
+}
 
-function vncPath(pathname) {
-  const targetPath = pathname.slice('/vnc'.length);
-  return targetPath || '/';
+function vncHeaders(request, endpoint) {
+  const { cookie, authorization, ...headers } = request.headers;
+  return { ...headers, host: `127.0.0.1:${endpoint.port}` };
 }
 
 function proxyVncHttp(request, response, url) {
-  if (!currentUser(request)) return json(response, { error: '请先登录' }, 401);
+  const endpoint = vncTarget(request, url);
   const target = httpRequest({
-    ...vncTarget,
+    host: endpoint.host, port: endpoint.port,
     method: request.method,
-    path: `${vncPath(url.pathname)}${url.search}`,
-    headers: { ...request.headers, host: '127.0.0.1:6080' },
+    path: `${endpoint.path}${url.search}`,
+    headers: vncHeaders(request, endpoint),
   }, (targetResponse) => {
-    response.writeHead(targetResponse.statusCode || 502, targetResponse.statusMessage ? { ...targetResponse.headers } : targetResponse.headers);
+    response.writeHead(targetResponse.statusCode || 502, { ...targetResponse.headers, 'cache-control': 'no-store' });
     targetResponse.pipe(response);
   });
+  target.setTimeout(15_000, () => target.destroy(new Error('远程桌面连接超时')));
+  response.once('close', () => target.destroy());
   target.on('error', (error) => {
     if (!response.headersSent) response.writeHead(502, { 'content-type': 'text/plain; charset=utf-8' });
     response.end(`VNC 代理不可用：${error.message}`);
@@ -2284,20 +2425,28 @@ function proxyVncHttp(request, response, url) {
   request.pipe(target);
 }
 
-function proxyVncWebSocket(request, socket, head, url, targetPath = vncPath(url.pathname)) {
+function proxyVncWebSocket(request, socket, head, url) {
   const crlf = String.fromCharCode(13, 10);
-  if (!currentUser(request)) {
-    socket.write(['HTTP/1.1 401 Unauthorized', 'Content-Length: 0', 'Connection: close', '', ''].join(crlf));
+  let endpoint;
+  try { endpoint = vncTarget(request, url); }
+  catch (error) {
+    socket.write([`HTTP/1.1 ${error.status || 404} Rejected`, 'Content-Length: 0', 'Connection: close', '', ''].join(crlf));
     socket.end();
     return;
   }
   const target = httpRequest({
-    ...vncTarget,
+    host: endpoint.host, port: endpoint.port,
     method: 'GET',
-    path: `${targetPath}${url.search}`,
-    headers: { ...request.headers, host: '127.0.0.1:6080' },
+    path: `${endpoint.path}${url.search}`,
+    headers: vncHeaders(request, endpoint),
   });
+  if (!remoteDesktops.track(endpoint.lease.platformId, socket, endpoint.lease.id)) { target.destroy(); return; }
+  socket.once('close', () => target.destroy());
+  socket.on('error', () => target.destroy());
+  target.setTimeout(15_000, () => target.destroy());
   target.on('upgrade', (targetResponse, targetSocket, targetHead) => {
+    target.setTimeout(0);
+    if (!remoteDesktops.track(endpoint.lease.platformId, targetSocket, endpoint.lease.id)) { socket.destroy(); return; }
     const statusLine = `HTTP/${targetResponse.httpVersion} ${targetResponse.statusCode} ${targetResponse.statusMessage || ''}`.trim();
     const responseHeaders = targetResponse.rawHeaders.reduce((lines, value, index, headers) => {
       if (index % 2 === 0) lines.push(`${value}: ${headers[index + 1]}`);
@@ -2308,6 +2457,8 @@ function proxyVncWebSocket(request, socket, head, url, targetPath = vncPath(url.
     if (head.length) targetSocket.write(head);
     targetSocket.pipe(socket);
     socket.pipe(targetSocket);
+    socket.once('close', () => targetSocket.destroy());
+    targetSocket.once('close', () => socket.destroy());
     targetSocket.on('error', () => socket.destroy());
     socket.on('error', () => targetSocket.destroy());
   });
@@ -2324,6 +2475,7 @@ function proxyVncWebSocket(request, socket, head, url, targetPath = vncPath(url.
 const server = createServer(async (request, response) => {
   try {
     const url = new URL(request.url, `http://${request.headers.host}`); const { pathname } = url;
+    if (pathname.startsWith('/api/') && !['GET', 'HEAD', 'OPTIONS'].includes(request.method) && !isTrustedOrigin(request)) throw requestError('请求来源不受信任', 403);
     if (pathname === '/vnc' || pathname.startsWith('/vnc/')) return proxyVncHttp(request, response, url);
     if (request.method === 'GET' && pathname === '/api/auth/status') {
       const user = currentUser(request);
@@ -2331,32 +2483,44 @@ const server = createServer(async (request, response) => {
     }
     if (request.method === 'POST' && pathname === '/api/auth/login') {
       const { username, password } = await bodyOf(request);
-      const user = db.prepare('SELECT * FROM users WHERE username = ? AND enabled = 1').get(String(username || '').trim());
-      if (!user || !passwordMatches(String(password || ''), user.password_hash)) { const error = new Error('用户名或密码错误'); error.status = 401; throw error; }
-      setSessionCookie(response, issueSession(user.id));
-      return json(response, { authenticated: true, user: { id: user.id, username: user.username } });
+      const name = inputName(username, '用户名', 128);
+      if (typeof password !== 'string' || !password.length || password.length > 1024) throw requestError('请输入有效的密码');
+      const address = request.socket.remoteAddress || 'unknown';
+      const release = loginGuard.enter(address);
+      try {
+        const user = db.prepare('SELECT * FROM users WHERE username = ? AND enabled = 1').get(name);
+        const matched = await passwordMatches(password, user?.password_hash || missingUserPasswordHash);
+        if (!user || !matched) throw requestError('用户名或密码错误', 401);
+        loginGuard.clear(address);
+        setSessionCookie(response, issueSession(user.id), undefined, request);
+        return json(response, { authenticated: true, user: { id: user.id, username: user.username } });
+      } finally { release(); }
     }
     if (request.method === 'POST' && pathname === '/api/auth/logout') {
-      expireSession(request); setSessionCookie(response, '', 0); return response.writeHead(204).end();
+      const owner = currentUser(request);
+      const token = requestCookieValue(request, sessionCookieName);
+      const identity = token && { userId: owner?.id, sessionId: sessionHash(token) };
+      expireSession(request);
+      if (owner && identity) await closeLoginOwner(identity);
+      else if (identity) await Promise.all([...sessions].filter(([, session]) => session.ownerSessionId === identity.sessionId).map(([id]) => closePlatformSession(id)));
+      setSessionCookie(response, '', 0, request); return response.writeHead(204).end();
     }
     if (request.method === 'GET' && pathname === '/api/version') {
       return json(response, { version: appVersion, releases: versionHistory.releases || [] });
     }
     const user = pathname.startsWith('/api/') ? requireUser(request) : undefined;
     if (request.method === 'GET' && pathname === '/api/dashboard') {
-      const userAgent = String(request.headers['user-agent'] || '');
-      const mobileClient = /Android|webOS|iPhone|iPad|iPod|Mobile/i.test(userAgent);
-      const detectedDesktopUrl = process.env.REMOTE_DESKTOP === 'true'
-        ? `/vnc/vnc.html?autoconnect=1&path=websockify&resize=${mobileClient ? 'scale' : 'remote'}&view_clip=false&view_only=false&reconnect=1`
-        : '';
-      return json(response, { ...dashboard(user.id, url.searchParams.get('date')), platformTypes, remoteDesktopUrl: detectedDesktopUrl });
+      return json(response, { ...dashboard(user.id, url.searchParams.get('date')), platformTypes, remoteDesktopUrl: '' });
     }
     if (request.method === 'POST' && pathname === '/api/shops') {
-      const { name } = await bodyOf(request); if (!name?.trim()) throw new Error('请输入店铺名称');
-      const result = db.prepare('INSERT INTO shops (name, user_id) VALUES (?, ?)').run(name.trim(), user.id); return json(response, { id: result.lastInsertRowid }, 201);
+      const { name } = await bodyOf(request);
+      const result = db.prepare('INSERT INTO shops (name, user_id) VALUES (?, ?)').run(inputName(name, '店铺名称'), user.id); return json(response, { id: result.lastInsertRowid }, 201);
     }
     const shopId = idFrom(pathname, /^\/api\/shops\/(\d+)$/);
     if (request.method === 'DELETE' && shopId) {
+      if (!db.prepare('SELECT 1 FROM shops WHERE id = ? AND user_id = ?').get(shopId, user.id)) throw requestError('门店不存在', 404);
+      const items = db.prepare('SELECT id FROM platforms WHERE shop_id = ?').all(shopId);
+      for (const item of items) await withPlatformLock(item.id, () => closePlatformSession(item.id, { persist: false }));
       const result = db.prepare('DELETE FROM shops WHERE id = ? AND user_id = ?').run(shopId, user.id);
       if (!result.changes) { const error = new Error('门店不存在'); error.status = 404; throw error; }
       return response.writeHead(204).end();
@@ -2364,18 +2528,18 @@ const server = createServer(async (request, response) => {
     const platformsShopId = idFrom(pathname, /^\/api\/shops\/(\d+)\/platforms$/);
     if (request.method === 'POST' && platformsShopId) {
       const { type, name } = await bodyOf(request);
-      if (!platformTypes[type]) throw new Error('暂不支持此平台');
-      if (!name?.trim()) throw new Error('请输入平台名称');
+      if (typeof type !== 'string' || !Object.hasOwn(platformTypes, type)) throw requestError('暂不支持此平台');
+      const platformName = inputName(name, '平台名称');
       if (!db.prepare('SELECT 1 FROM shops WHERE id = ? AND user_id = ?').get(platformsShopId, user.id)) { const error = new Error('门店不存在'); error.status = 404; throw error; }
-      const result = db.prepare('INSERT INTO platforms (shop_id, type, name, merchant_shop_id) VALUES (?, ?, ?, ?)').run(platformsShopId, type, name.trim(), `pending-${randomBytes(6).toString('hex')}`);
+      const result = db.prepare('INSERT INTO platforms (shop_id, type, name, merchant_shop_id) VALUES (?, ?, ?, ?)').run(platformsShopId, type, platformName, `pending-${randomBytes(6).toString('hex')}`);
       return json(response, { id: result.lastInsertRowid }, 201);
     }
     const platformId = idFrom(pathname, /^\/api\/platforms\/(\d+)$/);
     if (request.method === 'PATCH' && platformId) {
       const { name } = await bodyOf(request);
-      if (!name?.trim()) throw new Error('请输入平台名称');
+      const platformName = inputName(name, '平台名称');
       platformById(platformId, user.id);
-      db.prepare('UPDATE platforms SET name = ? WHERE id = ?').run(name.trim(), platformId);
+      db.prepare('UPDATE platforms SET name = ? WHERE id = ?').run(platformName, platformId);
       return response.writeHead(204).end();
     }
     if (request.method === 'DELETE' && platformId) {
@@ -2387,15 +2551,16 @@ const server = createServer(async (request, response) => {
       return response.writeHead(204).end();
     }
     const loginId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/login$/);
-    if (request.method === 'POST' && loginId) { platformById(loginId, user.id); await openLogin(loginId); return response.writeHead(204).end(); }
-    if (request.method === 'DELETE' && loginId) { platformById(loginId, user.id); await withPlatformLock(loginId, () => closePlatformSession(loginId)); return response.writeHead(204).end(); }
+    if (request.method === 'POST' && loginId) { platformById(loginId, user.id); return json(response, await openLogin(loginId, loginIdentity(request, user))); }
+    if (request.method === 'DELETE' && loginId) { platformById(loginId, user.id); if (sessions.has(loginId)) assertLoginOwner(loginId, loginIdentity(request, user)); await withPlatformLock(loginId, () => closePlatformSession(loginId)); return response.writeHead(204).end(); }
     const loginStateId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/login\/state$/);
-    if (request.method === 'GET' && loginStateId) { platformById(loginStateId, user.id); return json(response, await remoteLoginState(loginStateId)); }
+    if (request.method === 'GET' && loginStateId) { platformById(loginStateId, user.id); return json(response, await remoteLoginState(loginStateId, loginIdentity(request, user))); }
     const loginActionId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/login\/action$/);
-    if (request.method === 'POST' && loginActionId) { platformById(loginActionId, user.id); return json(response, await remoteLoginAction(loginActionId, await bodyOf(request))); }
+    if (request.method === 'POST' && loginActionId) { platformById(loginActionId, user.id); assertLoginOwner(loginActionId, loginIdentity(request, user)); if (remoteDesktops.enabled) remoteDesktops.renew(loginActionId, loginIdentity(request, user)); return json(response, await remoteLoginAction(loginActionId, await bodyOf(request))); }
     const authId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/authorization$/);
     if (request.method === 'POST' && authId) {
       platformById(authId, user.id);
+      assertLoginOwner(authId, loginIdentity(request, user));
       let captured = false;
       try {
         const auth = await withPlatformLock(authId, () => captureAuthorization(authId));
@@ -2409,30 +2574,42 @@ const server = createServer(async (request, response) => {
     const healthId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/login\/check$/);
     if (request.method === 'POST' && healthId) { platformById(healthId, user.id); return json(response, await checkPlatformAuthorization(healthId)); }
     const queryId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/query$/);
-    if (request.method === 'POST' && queryId) { platformById(queryId, user.id); const { date } = await bodyOf(request); return json(response, await queryAndSave(queryId, date)); }
+    if (request.method === 'POST' && queryId) { platformById(queryId, user.id); const { date } = await bodyOf(request); return json(response, await queryAndSave(queryId, businessDate(date, beijingToday()))); }
     const queryRangeId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/query-range$/);
     if (request.method === 'POST' && queryRangeId) {
       platformById(queryRangeId, user.id);
       const { startDate, endDate } = await bodyOf(request);
       if (!startDate || !endDate) throw new Error('请选择历史开始日期和结束日期');
+      dateSequence(businessDate(startDate), businessDate(endDate));
       return json(response, await queryAndSaveRange(queryRangeId, startDate, endDate));
     }
     const historyId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/performances$/);
-    if (request.method === 'GET' && historyId) { platformById(historyId, user.id); return json(response, db.prepare('SELECT * FROM performances WHERE platform_id = ? ORDER BY business_date DESC LIMIT 90').all(historyId)); }
+    if (request.method === 'GET' && historyId) {
+      platformById(historyId, user.id);
+      const history = performanceHistory(db, historyId, url.searchParams);
+      return json(response, Array.isArray(history) ? history.map(performanceView) : { ...history, records: history.records.map(performanceView) });
+    }
     const reviewSyncId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/reviews\/sync$/);
     if (request.method === 'POST' && reviewSyncId) {
       platformById(reviewSyncId, user.id);
       const { startDate, endDate, maxPages } = await bodyOf(request);
+      if (startDate !== undefined) businessDate(startDate);
+      if (endDate !== undefined) businessDate(endDate);
       return json(response, await syncTaobaoReviews(reviewSyncId, { startDate, endDate, maxPages }));
     }
     const reviewListId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/reviews$/);
     if (request.method === 'GET' && reviewListId) {
       platformById(reviewListId, user.id);
-      const limit = Math.min(Math.max(Number(url.searchParams.get('limit') || 50), 1), 200);
+      const limit = integerParameter(url.searchParams.get('limit'), 50, 1, 200, '评价记录数量');
+      const start = url.searchParams.get('startDate') ? businessDate(url.searchParams.get('startDate')) : '0001-01-01';
+      const end = url.searchParams.get('endDate') ? businessDate(url.searchParams.get('endDate')) : '9999-12-31';
+      if (start > end) throw requestError('开始日期不能晚于结束日期');
       return json(response, db.prepare(`SELECT id, platform_review_id, merchant_shop_id, rating, service_rating, quality_rating,
         package_rating, content, image_urls_json, item_names_json, order_created_at, rating_at, replied, reply_content,
         can_appeal, appealed, appeal_status, intercept_status_json, platform_status, platform_status_reason, local_status,
-        first_seen_at, last_seen_at FROM reviews WHERE platform_id = ? ORDER BY rating_at DESC, id DESC LIMIT ?`).all(reviewListId, limit));
+        first_seen_at, last_seen_at FROM reviews WHERE platform_id = ?
+        AND (? = 0 OR (substr(rating_at,1,10) >= ? AND substr(rating_at,1,10) <= ?))
+        ORDER BY rating_at DESC, id DESC LIMIT ?`).all(reviewListId, Number(url.searchParams.has('startDate') || url.searchParams.has('endDate')), start, end, limit));
     }
     const syncAttemptsId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/sync-attempts$/);
     if (request.method === 'GET' && syncAttemptsId) {
@@ -2442,28 +2619,36 @@ const server = createServer(async (request, response) => {
     }
     const pushPlatformId = idFrom(pathname, /^\/api\/platforms\/(\d+)\/push$/);
     if (request.method === 'POST' && pushPlatformId) {
-      const { date, refresh } = await bodyOf(request); const queryDate = date || beijingToday(); const platform = platformById(pushPlatformId, user.id); const record = await performanceForPush(platform, queryDate, { refresh: refresh === undefined ? true : Boolean(refresh) });
+      if (!dingTalkConfig(user.id).token) throw requestError('请先配置钉钉 Webhook Token');
+      const { date, refresh } = await bodyOf(request); const queryDate = businessDate(date, beijingToday());
+      if (refresh !== undefined && typeof refresh !== 'boolean') throw requestError('刷新选项必须为布尔值');
+      const platform = platformById(pushPlatformId, user.id); const record = await performanceForPush(platform, queryDate, { refresh: refresh === undefined ? true : refresh });
       await pushDingTalk(user.id, queryDate, [performancePushRow(platform, record)]);
       return response.writeHead(204).end();
     }
     const pushShopId = idFrom(pathname, /^\/api\/shops\/(\d+)\/push$/);
     if (request.method === 'POST' && pushShopId) {
-      const { date, refresh } = await bodyOf(request); const queryDate = date || beijingToday(); const shop = db.prepare('SELECT * FROM shops WHERE id = ? AND user_id = ?').get(pushShopId, user.id); if (!shop) throw new Error('店铺不存在');
+      if (!dingTalkConfig(user.id).token) throw requestError('请先配置钉钉 Webhook Token');
+      const { date, refresh } = await bodyOf(request); const queryDate = businessDate(date, beijingToday());
+      if (refresh !== undefined && typeof refresh !== 'boolean') throw requestError('刷新选项必须为布尔值');
+      const shop = db.prepare('SELECT * FROM shops WHERE id = ? AND user_id = ?').get(pushShopId, user.id); if (!shop) throw requestError('店铺不存在', 404);
       const items = db.prepare('SELECT * FROM platforms WHERE shop_id = ? AND enabled = 1').all(pushShopId);
-      const rows = [];
-      for (const item of items) rows.push(performancePushRow({ ...item, shop_name: shop.name }, await performanceForPush(item, queryDate, { refresh: refresh === undefined ? true : Boolean(refresh) })));
-      await pushDingTalkByShop(user.id, queryDate, rows); return response.writeHead(204).end();
+      const result = await collectManualPush(items.map((item) => ({ ...item, shop_name: shop.name })), queryDate, refresh === undefined ? true : refresh);
+      await pushDingTalkByShop(user.id, queryDate, result.rows, result.failures); return pushResponse(response, result);
     }
     if (request.method === 'POST' && pathname === '/api/push/shops') {
-      const { date, shopIds, refresh } = await bodyOf(request); const queryDate = date || beijingToday(); if (!Array.isArray(shopIds) || shopIds.length === 0) throw new Error('请选择至少一个店铺');
-      const rows = [];
-      for (const shopId of shopIds) {
-        const shop = db.prepare('SELECT * FROM shops WHERE id = ? AND user_id = ?').get(shopId, user.id); if (!shop) continue;
+      if (!dingTalkConfig(user.id).token) throw requestError('请先配置钉钉 Webhook Token');
+      const { date, shopIds, refresh } = await bodyOf(request); const queryDate = businessDate(date, beijingToday());
+      if (refresh !== undefined && typeof refresh !== 'boolean') throw requestError('刷新选项必须为布尔值');
+      if (!Array.isArray(shopIds) || !shopIds.length || shopIds.length > 200 || shopIds.some((id) => !Number.isSafeInteger(id) || id < 1)) throw requestError('请选择有效的门店');
+      const platforms = [];
+      for (const shopId of new Set(shopIds)) {
+        const shop = db.prepare('SELECT * FROM shops WHERE id = ? AND user_id = ?').get(shopId, user.id); if (!shop) throw requestError('门店不存在', 404);
         const items = db.prepare('SELECT * FROM platforms WHERE shop_id = ? AND enabled = 1').all(shop.id);
-        for (const item of items) rows.push(performancePushRow({ ...item, shop_name: shop.name }, await performanceForPush(item, queryDate, { refresh: refresh === undefined ? true : Boolean(refresh) })));
+        platforms.push(...items.map((item) => ({ ...item, shop_name: shop.name })));
       }
-      if (!rows.length) throw new Error('未找到可推送的平台店铺');
-      await pushDingTalkByShop(user.id, queryDate, rows); return response.writeHead(204).end();
+      const result = await collectManualPush(platforms, queryDate, refresh === undefined ? true : refresh);
+      await pushDingTalkByShop(user.id, queryDate, result.rows, result.failures); return pushResponse(response, result);
     }
     const jobId = idFrom(pathname, /^\/api\/jobs\/(\d+)$/);
     if (request.method === 'GET' && jobId) {
@@ -2478,6 +2663,7 @@ const server = createServer(async (request, response) => {
     }
     if (request.method === 'POST' && pathname === '/api/settings/dingtalk') {
       const { token, secret, webhook } = await bodyOf(request);
+      if ([token, secret, webhook].some((value) => value !== undefined && typeof value !== 'string')) throw requestError('机器人配置必须使用文本');
       let webhookToken;
       try { webhookToken = webhook ? new URL(webhook).searchParams.get('access_token') : undefined; } catch { throw new Error('Webhook 地址格式不正确'); }
       const current = dingTalkConfig(user.id);
@@ -2495,15 +2681,17 @@ const server = createServer(async (request, response) => {
     }
     if (request.method === 'PATCH' && pathname === '/api/settings') {
       const { syncEnabled, pushEnabled, syncTime, syncIntervalMinutes, syncWindowStart, syncWindowEnd, pushTime, pushTimes } = await bodyOf(request);
-      const validTime = (value) => /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+      const validTime = (value) => typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+      if ([syncEnabled, pushEnabled].some((value) => value !== undefined && typeof value !== 'boolean')) throw requestError('自动任务开关必须为布尔值');
       if (syncTime !== undefined && !validTime(syncTime)) throw new Error('同步时间格式必须为 HH:MM');
       if (syncWindowStart !== undefined && !validTime(syncWindowStart)) throw new Error('同步开始时间格式必须为 HH:MM');
       if (syncWindowEnd !== undefined && !validTime(syncWindowEnd)) throw new Error('同步结束时间格式必须为 HH:MM');
-      const interval = syncIntervalMinutes === undefined ? undefined : Number(syncIntervalMinutes);
+      if (syncIntervalMinutes === null) throw requestError('同步间隔必须是 15 至 1440 分钟的整数');
+      const interval = syncIntervalMinutes === undefined ? undefined : integerParameter(syncIntervalMinutes, 120, 15, 1440, '同步间隔');
       if (interval !== undefined && (!Number.isInteger(interval) || interval < 15 || interval > 1440)) throw new Error('同步间隔必须是 15 至 1440 分钟的整数');
       if (syncWindowStart !== undefined && syncWindowEnd !== undefined && clockMinutes(syncWindowStart) > clockMinutes(syncWindowEnd)) throw new Error('同步开始时间不能晚于结束时间');
       if (pushTime !== undefined && !validTime(pushTime)) throw new Error('推送时间格式必须为 HH:MM');
-      const normalizedPushTimes = pushTimes === undefined ? undefined : (Array.isArray(pushTimes) ? pushTimes.map((time) => String(time).trim()).filter(Boolean) : []);
+      const normalizedPushTimes = pushTimes === undefined ? undefined : (Array.isArray(pushTimes) && pushTimes.every((time) => typeof time === 'string') ? pushTimes.map((time) => time.trim()).filter(Boolean) : []);
       if (normalizedPushTimes !== undefined && (normalizedPushTimes.length !== 2 || normalizedPushTimes.some((time) => !validTime(time)) || new Set(normalizedPushTimes).size !== 2)) throw new Error('推送时间必须设置两个不同的 HH:MM 时刻');
       const primaryPushTime = normalizedPushTimes?.[0] || pushTime || null;
       const pushTimesValue = normalizedPushTimes?.join(',') || null;
@@ -2519,13 +2707,15 @@ const server = createServer(async (request, response) => {
           syncTime || null, interval ?? null, syncWindowStart || null, syncWindowEnd || null, primaryPushTime, pushTimesValue, user.id);
       return json(response, publicUserSettings(user.id));
     }
+    if (pathname.startsWith('/api/')) return json(response, { error: '接口不存在' }, 404);
     if (request.method === 'GET') return serveStatic(pathname, response);
     response.writeHead(405).end();
   } catch (error) {
     if (error?.code === 'SQLITE_CONSTRAINT_UNIQUE' && !error.status) {
       error.status = 409;
-      error.message = '平台店铺已存在，请勿重复添加相同的平台店铺';
+      error.message = /shops\./.test(error.message) ? '同一用户下已有同名门店' : '平台店铺已存在，请勿重复添加相同的平台店铺';
     }
+    if (error.retryAfter) response.setHeader('retry-after', String(error.retryAfter));
     json(response, { error: readableError(error) }, error.status || 400);
   }
 });
@@ -2534,33 +2724,35 @@ server.on('upgrade', (request, socket, head) => {
   try {
     const url = new URL(request.url, `http://${request.headers.host}`);
     if (url.pathname === '/vnc' || url.pathname.startsWith('/vnc/')) return proxyVncWebSocket(request, socket, head, url);
-    if (url.pathname === '/websockify') return proxyVncWebSocket(request, socket, head, url, '/websockify');
     socket.destroy();
   } catch { socket.destroy(); }
 });
 
+let shuttingDown = false;
+let schedulerTimer;
 async function shutdown(reason) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.warn(`[服务] 收到 ${reason}，正在关闭浏览器会话`);
+  clearInterval(schedulerTimer);
+  server.close();
+  await scheduler.close({ wait: false, cancelRunning: true });
+  browserOperations.close();
   const ids = [...sessions.keys()];
   await Promise.all(ids.map((platformId) => closePlatformSession(platformId, { persist: true }).catch(() => {})));
-  if (browser?.isConnected()) await browser.close().catch(() => {});
+  await remoteDesktops.close();
+  let drainTimeout;
+  await Promise.race([Promise.all([scheduler.drain(), browserOperations.drain()]), new Promise((done) => { drainTimeout = setTimeout(done, 5_000); })]);
+  clearTimeout(drainTimeout);
+  db.close();
   process.exit(0);
 }
 process.once('SIGTERM', () => { shutdown('SIGTERM').catch(() => process.exit(1)); });
 process.once('SIGINT', () => { shutdown('SIGINT').catch(() => process.exit(1)); });
 
-async function cleanupStaleMeituanBrowsers() {
-  try {
-    await execFileAsync('pkill', ['-f', '--', '--user-data-dir=/tmp/merchant-performance-meituan-']);
-    console.warn('[服务] 已清理服务上次异常退出遗留的美团浏览器进程');
-  } catch (error) {
-    // pkill 在没有匹配进程时以 1 退出，这是正常情况；其他错误也不应阻止服务启动。
-    if (error?.code !== 1) console.warn(`[服务] 清理遗留美团浏览器失败：${error.message}`);
-  }
-}
-await cleanupStaleMeituanBrowsers();
+await remoteDesktops.initialize();
 
 server.listen(port, '0.0.0.0', () => {
   console.log(`店务通已启动：http://localhost:${port}`);
-  runScheduler(); setInterval(runScheduler, 30_000).unref();
+  runScheduler(); schedulerTimer = setInterval(runScheduler, 30_000); schedulerTimer.unref();
 });
