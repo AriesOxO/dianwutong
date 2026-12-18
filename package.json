@@ -1,6 +1,12 @@
 {
   "name": "dianwutong",
   "private": true,
+  "description": "面向多门店外卖商家的多平台经营统计、历史查询、自动同步与通知服务",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/AriesOxO/dianwutong.git" },
+  "homepage": "https://github.com/AriesOxO/dianwutong#readme",
+  "bugs": { "url": "https://github.com/AriesOxO/dianwutong/issues" },
+  "keywords": ["merchant", "sqlite", "playwright", "dingtalk", "docker"],
   "version": "0.2.6",
   "type": "module",
   "scripts": {

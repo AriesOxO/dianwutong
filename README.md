@@ -1,6 +1,12 @@
 # 店务通
 
+[![CI](https://github.com/AriesOxO/dianwutong/actions/workflows/ci.yml/badge.svg)](https://github.com/AriesOxO/dianwutong/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![最新版本](https://img.shields.io/github/v/release/AriesOxO/dianwutong)](https://github.com/AriesOxO/dianwutong/releases/latest)
+
 面向网页版外卖商家平台的移动优先管理服务。提供多平台业绩统计、历史查询、自动同步、钉钉通知与淘宝闪购低星评价只读同步；数据保存于 SQLite。
+
+本项目按 [MIT 许可证](LICENSE) 开源，欢迎通过 [贡献指南](.github/CONTRIBUTING.md) 参与。普通问题使用 [Issue 模板](https://github.com/AriesOxO/dianwutong/issues/new/choose)，安全漏洞使用 [私密报告入口](.github/SECURITY.md)。
 
 ## 功能
 
@@ -33,6 +39,25 @@ npm start
 Linux/macOS 创建配置使用 `cp .env.example .env`。开发时执行 `npm run dev` 自动重启服务；前端直接提供静态文件，无独立构建步骤。
 
 自动化验证执行 `npm test`，覆盖数据、接口、调度和浏览器交互，使用隔离服务与合成数据。测试范围及人工验收见 [回归验证说明](docs/testing/regression.md)。
+
+GitHub Actions 自动执行 Node.js 22/24 回归、完整 Git 历史密钥扫描、容器构建及隔离桌面基础检查。CI 使用合成凭据和本机测试页面，不访问真实商家账号或发送通知。
+
+## 界面预览
+
+下图来自本地运行的实际页面。门店、金额和授权状态均为合成演示数据，不代表真实商家账号或平台接入结果。
+
+![桌面经营概览](docs/assets/screenshots/desktop-overview.png)
+
+<details>
+<summary>手机门店、历史记录与定时配置</summary>
+
+<img src="docs/assets/screenshots/mobile-shops.png" alt="手机门店管理，使用合成演示数据" width="390" />
+
+![历史记录](docs/assets/screenshots/desktop-history.png)
+
+![定时配置](docs/assets/screenshots/desktop-settings.png)
+
+</details>
 
 ## 服务器部署（正式方案）
 
@@ -90,3 +115,12 @@ docker compose up -d --build
 本机开发默认使用浏览器截图交互作为兼容模式；Docker 部署自动启用受主服务会话保护的 noVNC。公网部署前仍必须使用 HTTPS 反向代理，并确保 WebSocket Upgrade 可以透传。
 
 自动化测试中的平台响应为模拟数据，不能代替真实商家登录、风控、账单金额及钉钉送达验收。京东当天“财务待结算”暂取首页预计收入，页面和通知需按数据来源理解；更精确的财务口径仍需真实账单验证。
+
+## 参与与许可证
+
+- [贡献指南](.github/CONTRIBUTING.md)：开发环境、测试、提交和 PR 要求。
+- [社区行为规范](.github/CODE_OF_CONDUCT.md)：讨论与协作方式。
+- [安全策略](.github/SECURITY.md)：支持版本及私密漏洞报告。
+- [第三方软件声明](THIRD_PARTY_NOTICES.md)：依赖与容器组件的原许可证和版权通知。
+
+`package.json` 的 `private: true` 用于防止将这项服务误发布到 npm，不影响 GitHub 仓库公开或 MIT 开源许可。源码可按 MIT 条款使用和修改，第三方组件继续遵守各自许可证。

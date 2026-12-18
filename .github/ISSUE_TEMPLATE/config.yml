@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 私密报告安全漏洞
+    url: https://github.com/AriesOxO/dianwutong/security/advisories/new
+    about: 可能造成越权或泄露的问题请私密提交，不要发布公开 Issue。
+  - name: 运行与部署说明
+    url: https://github.com/AriesOxO/dianwutong#readme
+    about: 查看开发命令、配置与已验证范围。

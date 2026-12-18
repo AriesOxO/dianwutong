@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: 测试 (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - name: 安装锁定依赖
+        run: npm ci
+      - name: 安装测试浏览器和系统依赖
+        run: npx playwright install --with-deps chromium
+      - name: 检查 JavaScript 语法
+        run: |
+          node --check server.mjs
+          node --check public/app.js
+          node --check public/login.js
+          for file in lib/*.mjs; do node --check "$file"; done
+      - name: 运行隔离回归
+        run: npm test
+      - name: 检查 Compose 配置
+        # 仅解析配置，不使用这些占位值启动服务。
+        env:
+          APP_ENCRYPTION_KEY: placeholder
+          ADMIN_USERNAME: ci
+          ADMIN_PASSWORD: placeholder
+        run: docker compose config --quiet
+
+  secrets:
+    name: 安全扫描
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 校验并运行完整历史扫描
+        env:
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          directory="${RUNNER_TEMP}/gitleaks"
+          mkdir -p "$directory"
+          curl --fail --location --retry 3 "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}" --output "$directory/$archive"
+          cd "$directory"
+          printf '%s  %s\n' "$GITLEAKS_SHA256" "$archive" | sha256sum --check
+          tar --extract --gzip --file "$archive"
+          cd "$GITHUB_WORKSPACE"
+          "$directory/gitleaks" git . --redact --no-banner --log-level warn
+
+  container:
+    name: 容器构建
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 构建容器
+        run: docker build --tag dianwutong:ci .
+      - name: 验证服务启动
+        run: |
+          docker run --detach --name dianwutong-ci --publish 127.0.0.1:3000:3000 --shm-size 512m \
+            --env APP_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
+            --env ADMIN_USERNAME=ci --env ADMIN_PASSWORD="$(openssl rand -hex 16)" \
+            --env SCHEDULER_ENABLED=false dianwutong:ci
+          for attempt in $(seq 1 60); do
+            if curl --fail --silent http://127.0.0.1:3000/api/auth/status >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent http://127.0.0.1:3000/api/auth/status | python3 -c 'import json,sys; assert json.load(sys.stdin)["authenticated"] is False'
+      - name: 验证独立桌面和浏览器
+        # 只访问容器内的 noVNC 静态文件和 data 页面，不访问商家平台。
+        run: |
+          docker exec -i dianwutong-ci node --input-type=module <<'NODE'
+          import { chromium } from 'playwright';
+          import { createRemoteDesktopManager } from './lib/remote-desktop.mjs';
+          const manager = createRemoteDesktopManager({ enabled: true, width: 1280, height: 900, maxSessions: 2, ttlMs: 60000, maxLifetimeMs: 120000 });
+          const browsers = [];
+          try {
+            await manager.initialize();
+            const identities = [1, 2].map((id) => ({ platformId: id, userId: id, sessionId: `ci-desktop-${id}` }));
+            const leases = [];
+            for (const identity of identities) {
+              const lease = await manager.acquire(identity);
+              leases.push(lease);
+              const target = manager.resolve(new URL(lease.desktopUrl, 'http://localhost').pathname, identity);
+              const response = await fetch(`http://${target.host}:${target.port}${target.path}`, { signal: AbortSignal.timeout(5000) });
+              if (!response.ok) throw new Error('noVNC 静态页面不可访问');
+              const browser = await chromium.launch({ headless: false, args: ['--no-sandbox'], env: { ...process.env, ...lease.env } });
+              browsers.push(browser);
+              const context = await browser.newContext({ locale: 'zh-CN', timezoneId: 'Asia/Shanghai' });
+              const page = await context.newPage();
+              await page.goto(`data:text/html,<title>CI-${identity.platformId}</title>`);
+              if (await page.title() !== `CI-${identity.platformId}`) throw new Error('隔离浏览器未正常加载');
+            }
+            if (leases[0].display === leases[1].display || leases[0].port === leases[1].port) throw new Error('远程资源没有隔离');
+            let rejected = false;
+            try { manager.resolve(new URL(leases[0].desktopUrl, 'http://localhost').pathname, identities[1]); } catch (error) { rejected = error.status === 404; }
+            if (!rejected) throw new Error('远程桌面未校验用户归属');
+            console.log('独立桌面、浏览器和资源归属检查通过');
+          } finally {
+            await Promise.allSettled(browsers.map((browser) => browser.close()));
+            await manager.close();
+          }
+          NODE
+      - name: 输出失败容器日志
+        if: failure()
+        run: docker logs dianwutong-ci || true
+      - name: 回收测试容器
+        if: always()
+        run: docker rm --force dianwutong-ci || true

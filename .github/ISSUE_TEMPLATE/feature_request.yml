@@ -1,0 +1,31 @@
+name: 功能建议
+description: 提出具体场景、预期行为和改进建议
+title: "[建议] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: 请使用虚构或脱敏场景说明需求；安全问题请通过私密报告入口提交。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的问题
+      description: 谁在什么操作中遇到了困难？当前功能为什么不足？
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 期望的行为
+      description: 描述可观察的结果，可提供简单示例。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 已考虑的替代方案（可选）
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充信息（可选）
+      description: 兼容性、部署限制或可提供的实现帮助；不要上传真实平台数据。
