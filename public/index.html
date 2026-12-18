@@ -18,6 +18,7 @@
         <button type="button" data-view="overview">概览</button>
         <button type="button" data-view="shops">门店</button>
         <button type="button" data-view="history">历史</button>
+        <button type="button" data-view="reviews">差评申诉</button>
         <button type="button" data-view="settings">设置</button>
       </nav>
       <section id="operation-report" class="operation-report" hidden aria-live="polite"><div><p class="eyebrow" id="operation-report-title">同步结果</p><p id="operation-report-message"></p><ul id="operation-report-details"></ul></div><button id="operation-report-close" class="text-button" type="button">关闭</button></section>
@@ -56,6 +57,18 @@
         <section id="history-list" class="history-groups" aria-live="polite"></section>
       </section>
 
+      <section class="view-pane" data-view-pane="reviews" hidden>
+        <div class="page-heading"><p class="eyebrow">淘宝闪购</p><h2>低星评价</h2><p class="section-hint">同步 1–4 星评价；当前仅保存评价和平台申诉状态，不会提交申诉。</p></div>
+        <section class="history-filters" aria-label="评价同步筛选">
+          <label>平台<select id="review-platform"></select></label>
+          <label>开始日期<input id="review-start" type="date" /></label>
+          <label>结束日期<input id="review-end" type="date" /></label>
+          <div class="history-actions"><button class="dark-button" id="review-sync" type="button" data-network-action>同步低星评价</button></div>
+        </section>
+        <p id="review-summary" class="section-hint">请选择淘宝闪购平台并同步评价。</p>
+        <section id="review-list" class="history-groups" aria-live="polite"></section>
+      </section>
+
       <section class="view-pane settings" data-view-pane="settings" hidden aria-label="钉钉推送配置">
         <div><p class="eyebrow">通知与调度</p><h2>钉钉机器人</h2><p id="dingtalk-status">正在读取配置</p></div>
         <form id="dingtalk-form">
@@ -68,12 +81,15 @@
         <div class="page-heading schedule-heading"><p class="eyebrow">自动任务</p><h2>同步与推送</h2></div>
         <form id="schedule-form" class="schedule-form">
           <label class="switch-label"><input id="sync-enabled" type="checkbox" /> 自动同步</label>
-          <label>同步时间<input id="sync-time" type="time" required /></label>
+          <label>同步间隔（分钟）<input id="sync-interval" type="number" min="15" max="1440" step="15" required /></label>
+          <label>同步开始时间<input id="sync-window-start" type="time" required /></label>
+          <label>同步结束时间<input id="sync-window-end" type="time" required /></label>
           <label class="switch-label"><input id="push-enabled" type="checkbox" /> 自动推送</label>
           <label>推送时间 1<input id="push-time-1" type="time" required /></label>
           <label>推送时间 2<input id="push-time-2" type="time" required /></label>
           <button class="outline-button">保存定时设置</button>
         </form>
+        <p class="config-note">同步按开始时间对齐执行；每次自动推送前都会先重新同步当天数据。</p>
         <p id="schedule-status" class="config-note"></p>
         <ul id="job-history" class="job-history" aria-label="最近自动任务"></ul>
         <section class="version-info" aria-label="版本信息">

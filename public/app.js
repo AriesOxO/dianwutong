@@ -92,7 +92,9 @@ function openConfirmation(title, message, allowRefresh = false) {
 async function confirmAction(title, message) { return (await openConfirmation(title, message)).confirmed; }
 function confirmPushAction(title, message) { return openConfirmation(title, message, true); }
 function jobTitle(job) {
-  return job.job_type.startsWith('daily_push') ? '业绩推送' : '历史同步';
+  if (job.job_type.startsWith('daily_push')) return '业绩推送';
+  if (job.job_type.startsWith('interval_sync')) return '定时同步';
+  return '历史同步';
 }
 function jobStatus(job) {
   if (job.status === 'success') return '完成';
@@ -163,11 +165,48 @@ async function loadVersionInformation() {
 }
 
 function setView(view, updateHash = true) {
-  const available = new Set(['overview', 'shops', 'history', 'settings']);
+  const available = new Set(['overview', 'shops', 'history', 'reviews', 'settings']);
   activeView = available.has(view) ? view : 'overview';
   document.querySelectorAll('[data-view-pane]').forEach((pane) => { pane.hidden = pane.dataset.viewPane !== activeView; });
   document.querySelectorAll('[data-view]').forEach((item) => item.classList.toggle('active', item.dataset.view === activeView));
   if (updateHash && location.hash !== `#${activeView}`) location.hash = activeView;
+}
+
+function populateReviewPlatforms() {
+  const select = $('#review-platform');
+  if (!select) return;
+  const current = select.value;
+  select.replaceChildren();
+  allPlatforms().filter((platform) => platform.type === 'taobao_flash').forEach((platform) => {
+    const option = document.createElement('option'); option.value = platform.id; option.textContent = `${platform.shop_name || '门店'} · ${platform.name}`; select.append(option);
+  });
+  if ([...select.options].some((option) => option.value === current)) select.value = current;
+}
+
+function reviewStatusLabel(status) {
+  return ({ platform_resolved: '平台已处理', platform_pending: '平台处理中', eligible: '可申诉', needs_verification: '待确认', not_recommended: '不建议申诉' }[status]) || status || '待确认';
+}
+
+function renderReviews(rows = []) {
+  const list = $('#review-list'); if (!list) return;
+  list.replaceChildren();
+  if (!rows.length) { list.append(text(document.createElement('p'), '暂无已同步的低星评价。')); return; }
+  rows.forEach((review) => {
+    const card = document.createElement('article'); card.className = 'history-group review-card';
+    const heading = document.createElement('div'); heading.className = 'history-group-heading';
+    heading.append(text(document.createElement('strong'), `${review.rating} 星 · ${formatDateTime(review.rating_at)}`), text(document.createElement('small'), reviewStatusLabel(review.platform_status)));
+    const content = text(document.createElement('p'), review.content || '（无文字评价）'); content.className = 'review-content';
+    const meta = text(document.createElement('small'), review.platform_status_reason || ''); meta.className = 'section-hint';
+    card.append(heading, content, meta); list.append(card);
+  });
+}
+
+async function loadReviews() {
+  const platformId = $('#review-platform')?.value;
+  if (!platformId) { renderReviews([]); $('#review-summary').textContent = '当前没有淘宝闪购平台。'; return; }
+  const rows = await request(`/api/platforms/${platformId}/reviews?limit=200`);
+  renderReviews(rows);
+  $('#review-summary').textContent = `已保存 ${rows.length} 条低星评价（最多展示 200 条）。`;
 }
 
 function responsiveRemoteDesktopUrl(value) {
@@ -380,11 +419,15 @@ function renderStatus() {
   const settings = model.settings || {};
   $('#sync-enabled').checked = settings.syncEnabled !== false;
   $('#push-enabled').checked = settings.pushEnabled !== false;
-  $('#sync-time').value = settings.syncTime || '12:00';
+  $('#sync-interval').value = settings.syncIntervalMinutes || 120;
+  $('#sync-window-start').value = settings.syncWindowStart || '09:00';
+  $('#sync-window-end').value = settings.syncWindowEnd || '23:00';
   const pushTimes = settings.pushTimes || [settings.pushTime || '14:00', '22:30'];
   $('#push-time-1').value = pushTimes[0] || '14:00';
   $('#push-time-2').value = pushTimes[1] || '22:30';
-  $('#sync-time').disabled = !$('#sync-enabled').checked;
+  $('#sync-interval').disabled = !$('#sync-enabled').checked;
+  $('#sync-window-start').disabled = !$('#sync-enabled').checked;
+  $('#sync-window-end').disabled = !$('#sync-enabled').checked;
   $('#push-time-1').disabled = !$('#push-enabled').checked;
   $('#push-time-2').disabled = !$('#push-enabled').checked;
   const job = model.lastJob;
@@ -649,9 +692,12 @@ function platformNode(platform) {
   const title = document.createElement('div'); title.className = 'platform-title';
   const idLine = document.createElement('small'); idLine.className = 'platform-id-line';
   idLine.append(document.createTextNode(`${platform.platformName} · 店铺 ID ${platform.detectedShopId || '登录后自动识别'} `));
-  const loginBadge = text(document.createElement('span'), platform.authorizationStatus === 'ok' ? '已登录' : platform.authorizationStatus === 'expired' ? '登录已过期' : '待验证');
+  const loginLabel = platform.authorizationStatus === 'ok' ? '已登录'
+    : platform.authorizationStatus === 'saved' ? '待平台验证'
+      : platform.authorizationStatus === 'expired' ? '登录已过期' : '待验证';
+  const loginBadge = text(document.createElement('span'), loginLabel);
   loginBadge.className = `platform-login-badge ${platform.authorizationStatus || 'checking'}`;
-  loginBadge.title = platform.authorizationCheckedAt ? `最近检查：${formatDateTime(platform.authorizationCheckedAt)}` : '等待自动检查';
+  loginBadge.title = platform.authorizationMessage || (platform.authorizationCheckedAt ? `最近检查：${formatDateTime(platform.authorizationCheckedAt)}` : '等待自动检查');
   idLine.append(loginBadge);
   title.append(text(document.createElement('strong'), platform.name), idLine);
   const amount = document.createElement('div'); amount.className = 'platform-value';
@@ -723,13 +769,15 @@ function render() {
     if (!expandedShopIds.size) expandedShopIds.add(model.shops[0].id);
     model.shops.forEach((shop) => list.append(shopNode(shop)));
   }
-  populateHistoryFilters(); renderSelection(); renderStatus(); renderOverview(); renderHistory();
+  populateHistoryFilters(); populateReviewPlatforms(); renderSelection(); renderStatus(); renderOverview(); renderHistory();
   renderOperationReport(); applyNetworkState();
 }
 
 $('#date').value = today();
 $('#history-start').value = monthStart();
 $('#history-end').value = today();
+$('#review-start').value = '2020-01-01';
+$('#review-end').value = today();
 $('#date').addEventListener('change', () => load().catch((error) => showNotice(error.message, true)));
 $('#date-today').addEventListener('click', () => { $('#date').value = today(); load().catch((error) => showNotice(error.message, true)); });
 $('#date-yesterday').addEventListener('click', () => { $('#date').value = relativeDate(-1); load().catch((error) => showNotice(error.message, true)); });
@@ -749,6 +797,22 @@ $('#push-all').addEventListener('click', (event) => { const shopIds = (model?.sh
 $('#history-shop').addEventListener('change', (event) => { historyShopFilter = event.target.value; historyPlatformFilter = 'all'; populateHistoryFilters(); renderHistory(); });
 $('#history-platform').addEventListener('change', (event) => { historyPlatformFilter = event.target.value; renderHistory(); });
 $('#history-load').addEventListener('click', (event) => { setBusy(event.currentTarget, true); loadHistoryRecords().finally(() => setBusy(event.currentTarget, false)); });
+$('#review-platform').addEventListener('change', () => loadReviews().catch((error) => showNotice(error.message, true)));
+$('#review-sync').addEventListener('click', async (event) => {
+  if (!requireOnline()) return;
+  const platformId = $('#review-platform').value;
+  if (!platformId) return showNotice('请先添加淘宝闪购平台', true);
+  const startDate = $('#review-start').value || monthStart(); const endDate = $('#review-end').value || today();
+  if (startDate > endDate) return showNotice('开始日期不能晚于结束日期', true);
+  setBusy(event.currentTarget, true, '同步中...'); showNotice();
+  try {
+    const result = await request(`/api/platforms/${platformId}/reviews/sync`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ startDate, endDate }) });
+    await loadReviews();
+    const statuses = Object.entries(result.statusCounts || {}).map(([key, value]) => `${reviewStatusLabel(key)} ${value}`).join('，');
+    showNotice(`评价同步完成：抓取 ${result.fetched} 条，低星 ${result.matched} 条，新保存 ${result.created} 条${statuses ? `；${statuses}` : ''}`);
+  } catch (error) { showNotice(error.message, true); }
+  finally { setBusy(event.currentTarget, false); }
+});
 $('#history-sync').addEventListener('click', (event) => {
   const platforms = selectedHistoryPlatforms();
   if (!$('#history-start').value || !$('#history-end').value) return showNotice('请选择历史日期范围', true);
@@ -760,8 +824,8 @@ $('#dingtalk-test').addEventListener('click', async (event) => {
   if (!await confirmAction('发送测试通知', '将向当前已配置的钉钉机器人发送一条测试消息。')) return;
   action(event.currentTarget, () => request('/api/settings/dingtalk/test', { method: 'POST' }), '测试通知已发送。');
 });
-$('#schedule-form').addEventListener('submit', (event) => { event.preventDefault(); const save = $('button', event.currentTarget); action(save, () => request('/api/settings', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ syncEnabled: $('#sync-enabled').checked, pushEnabled: $('#push-enabled').checked, syncTime: $('#sync-time').value, pushTimes: [$('#push-time-1').value, $('#push-time-2').value] }) }), '定时设置已保存。'); });
-$('#sync-enabled').addEventListener('change', () => { $('#sync-time').disabled = !$('#sync-enabled').checked; });
+$('#schedule-form').addEventListener('submit', (event) => { event.preventDefault(); const save = $('button', event.currentTarget); action(save, () => request('/api/settings', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ syncEnabled: $('#sync-enabled').checked, pushEnabled: $('#push-enabled').checked, syncIntervalMinutes: Number($('#sync-interval').value), syncWindowStart: $('#sync-window-start').value, syncWindowEnd: $('#sync-window-end').value, pushTimes: [$('#push-time-1').value, $('#push-time-2').value] }) }), '定时设置已保存。'); });
+$('#sync-enabled').addEventListener('change', () => { const enabled = $('#sync-enabled').checked; $('#sync-interval').disabled = !enabled; $('#sync-window-start').disabled = !enabled; $('#sync-window-end').disabled = !enabled; });
 $('#push-enabled').addEventListener('change', () => { $('#push-time-1').disabled = !$('#push-enabled').checked; $('#push-time-2').disabled = !$('#push-enabled').checked; });
 $('#remote-close').addEventListener('click', closeRemoteLogin);
 $('#remote-reconnect').addEventListener('click', reconnectRemoteLogin);
