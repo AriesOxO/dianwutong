@@ -23,20 +23,60 @@
 - 淘宝闪购 1–4 星评价可按日期同步和查看，保留平台评价与申诉状态；当前不生成申诉草稿、不提交申诉。
 - 通知使用钉钉机器人 Token，可配置 SEC 加签密钥。
 
-## 启动
+## 部署方式
 
-使用 Node.js 22.14 或更新版本及 npm 10 或更新版本，在仓库根目录执行。Windows 示例：
+| 方式 | 适用场景 | 环境要求 | 平台登录方式 |
+| --- | --- | --- | --- |
+| 本地部署 | 个人电脑使用、开发调试 | Node.js 22.14+、npm 10+、Chromium | 看板中的浏览器截图与远程操作 |
+| Docker 部署 | 服务器长期运行、多人使用 | Docker Engine 或 Docker Desktop、Compose 2.24.4+ | 看板中的独立 noVNC 桌面 |
+
+完整的环境配置、HTTPS 代理、日常维护、备份恢复与排错步骤见 [部署指南](docs/development/deployment.md)。
+
+## 本地部署
+
+推荐使用 Node.js 24 LTS；Windows、macOS 或带图形桌面的 Linux 均可运行。先安装 Git、Node.js，确认 `node --version` 和 `npm --version` 满足上述要求，再执行：
+
+```bash
+git clone https://github.com/AriesOxO/dianwutong.git
+cd dianwutong
+npm ci
+```
+
+首次创建 `.env`。Windows PowerShell：
 
 ```powershell
-npm ci
-# Linux 或未安装 Edge 的机器首次使用时执行
-npx playwright install chromium
-# 首次启动前复制并填写管理员账号、加密密钥
 Copy-Item .env.example .env
+```
+
+Linux/macOS：
+
+```bash
+cp .env.example .env
+```
+
+生成随机加密密钥，将输出填入 `.env` 的 `APP_ENCRYPTION_KEY`，并设置 `ADMIN_USERNAME`、`ADMIN_PASSWORD`；密码至少 8 个字符，建议使用密码管理器生成。仅在首次配置时复制文件，升级保留已有 `.env` 和密钥。
+
+```bash
+node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
+```
+
+Windows/macOS 安装浏览器并启动：
+
+```bash
+npx playwright install chromium
 npm start
 ```
 
-Linux/macOS 创建配置使用 `cp .env.example .env`。开发时执行 `npm run dev` 自动重启服务；前端直接提供静态文件，无独立构建步骤。
+Linux 首次安装还需补齐浏览器系统依赖：
+
+```bash
+npx playwright install --with-deps chromium
+npm start
+```
+
+访问 `http://localhost:3000`，使用配置的管理员账号登录。无图形桌面的 Linux 服务器推荐采用下方 Docker 方案。本地改端口在 `.env` 设置 `PORT=3100`，随后访问 `http://localhost:3100`；`HOST_PORT` 只用于 Docker 端口映射。
+
+服务在当前终端运行，按 `Ctrl+C` 停止；自动同步和推送需要服务持续运行。开发时执行 `npm run dev` 自动重启服务；前端直接提供静态文件，无独立构建步骤。
 
 自动化验证执行 `npm test`，覆盖数据、接口、调度和浏览器交互，使用隔离服务与合成数据。测试范围及人工验收见 [回归验证说明](docs/testing/regression.md)。
 
@@ -59,26 +99,56 @@ GitHub Actions 自动执行 Node.js 22/24 回归、完整 Git 历史密钥扫描
 
 </details>
 
-## 服务器部署（正式方案）
+## Docker 部署
 
-生产部署使用容器内的 Chromium、Xvfb、x11vnc 和 noVNC。手机通过 noVNC 操作服务端的真实浏览器，服务端保存该浏览器的登录 Cookie；手机浏览器自身的 Cookie 不参与授权。移动端自动使用缩放模式，电脑端使用远程尺寸模式，避免登录页面被裁剪。
+安装 Docker Engine 或 Docker Desktop，并确认 Docker 引擎已经运行；Windows/macOS 的 Docker Desktop 使用 Linux 容器。Docker 方案无需在宿主机安装 Node.js、npm 或 Chromium。获取源码并按上方方法创建 `.env`，填写管理员账号和稳定的加密密钥；没有 Node.js 时的密钥生成方式见 [配置说明](docs/development/deployment.md#配置环境变量)。
 
-```bash
-cp .env.example .env
-# 编辑 .env，设置 APP_ENCRYPTION_KEY、ADMIN_USERNAME、ADMIN_PASSWORD
-docker compose up -d --build
+### 本机 HTTP 访问
+
+在仓库根目录创建 `compose.local.yml`，内容如下。它将端口限制在宿主机本地，并为 HTTP 访问关闭安全 Cookie：
+
+```yaml
+services:
+  dianwutong:
+    ports: !override
+      - "127.0.0.1:${HOST_PORT:-3000}:3000"
+    environment:
+      COOKIE_SECURE: "false"
+    shm_size: "512m"
 ```
 
-通过 HTTPS 反向代理域名访问服务。点击平台“登录”后，服务创建独立桌面，看板嵌入受当前用户和应用登录会话保护的 noVNC 浏览器。VNC 与 websockify 仅监听容器内部本机端口，外部通过主服务的租约路径访问；完成登录后自动读取授权并回收登录窗口。
+```bash
+docker compose -f docker-compose.yml -f compose.local.yml config --quiet
+docker compose -f docker-compose.yml -f compose.local.yml up -d --build
+docker compose -f docker-compose.yml -f compose.local.yml ps
+docker compose -f docker-compose.yml -f compose.local.yml logs --tail=100 dianwutong
+```
+
+访问 `http://localhost:3000`。如需改用 `3100`，在 `.env` 设置 `HOST_PORT=3100` 后重新执行 `up -d`。后续维护继续使用相同的两个 `-f` 参数。
+
+### 服务器 HTTPS 访问
+
+在 `.env` 设置 `APP_ORIGIN=https://你的域名`，配置 HTTPS 反向代理并透传 WebSocket Upgrade。按 [服务器部署步骤](docs/development/deployment.md#服务器-https-部署) 创建 `compose.production.yml` 后执行：
+
+```bash
+docker compose -f docker-compose.yml -f compose.production.yml config --quiet
+docker compose -f docker-compose.yml -f compose.production.yml up -d --build
+```
+
+通过配置的 HTTPS 域名访问。容器默认设置 `NODE_ENV=production`，会话 Cookie 默认带 `Secure`；直接通过服务器 IP 的 HTTP 地址访问可能无法保持登录。`COOKIE_SECURE` 不在现有 Compose 的环境映射中，仅写入 `.env` 不会传入容器，本机 HTTP 方案使用覆盖文件显式设置它。
+
+容器包含 Chromium、Xvfb、x11vnc 和 noVNC。点击平台“登录”后，服务创建独立桌面，看板嵌入受当前用户和应用登录会话保护的浏览器；完成登录后自动读取授权并回收窗口。手机浏览器自身的 Cookie 不参与平台授权。
 
 - 应用只映射主服务端口，默认 TCP `3000`，可通过 `HOST_PORT` 调整；用户通过 HTTPS 反向代理访问，代理需支持 WebSocket Upgrade，无需开放 VNC 端口。
 - 生产环境会话 Cookie 默认带 `Secure`，应通过 HTTPS 登录。反向代理保留客户端 `Host`；需要固定可信来源时，在 `.env` 设置 `APP_ORIGIN` 为实际 HTTPS 域名。
-- `data/` 是持久化卷，保存 SQLite 数据、加密密钥和加密的浏览器 Storage State。`APP_ENCRYPTION_KEY` 必须稳定保存，变更后旧登录态无法解密。
+- 仓库下的 `data/` 绑定挂载到容器 `/app/data`，保存 SQLite 数据和加密的浏览器 Storage State；使用自动生成密钥时还包含 `.settings-key`。显式配置的 `APP_ENCRYPTION_KEY` 位于 `.env`，备份时一并保存，变更后旧登录态无法解密。
 - 默认最多同时创建 4 个远程桌面；登录窗口空闲 10 分钟或存活超过 30 分钟后回收。关闭窗口、退出应用、删除平台及服务停止也会释放关联资源。
 - 通过 `REMOTE_DESKTOP_MAX_SESSIONS`、`REMOTE_DESKTOP_IDLE_MS` 和 `REMOTE_DESKTOP_MAX_LIFETIME_MS` 调整资源上限与租期；空闲时限默认 `600000` 毫秒，最长时限默认 `1800000` 毫秒。
 - 二维码登录不能用同一部手机扫描其正在显示的 noVNC 画面；使用账号密码、短信验证码或另一台设备扫码。
 
-访问 `http://localhost:3000`，使用 `ADMIN_USERNAME`、`ADMIN_PASSWORD` 登录后按顺序操作：
+## 首次使用
+
+使用本地地址或部署的 HTTPS 域名访问服务，以 `ADMIN_USERNAME`、`ADMIN_PASSWORD` 登录后按顺序操作。管理员只在数据库没有用户时创建，之后修改 `.env` 的账号或密码不会重置已有用户。
 
 1. 新建店铺。
 2. 在店铺下添加“淘宝闪购”、“美团外卖”或“京东秒送”平台，平台店铺 ID 会在登录后自动识别。
@@ -92,7 +162,7 @@ docker compose up -d --build
 
 - 默认数据库：`data/flash-sale.sqlite`，可用 `DATABASE_FILE` 覆盖。
 - 登录 Cookie 与站点存储状态按平台使用 AES-256-GCM 加密保存至 SQLite，服务重启后会自动恢复；授权过期或平台风控时仍需重新登录。
-- 页面填写的钉钉 Token 和可选的 `SEC` 加签密钥都会加密后按用户保存到 SQLite；服务会自动把 `timestamp` 和 HMAC-SHA256 签名追加到调用地址。加密密钥保存在本机未跟踪的 `data/.settings-key`。生产环境建议设置 `APP_ENCRYPTION_KEY`，并使用 `DINGTALK_WEBHOOK_TOKEN`、`DINGTALK_WEBHOOK_SECRET` 环境变量覆盖页面配置。
+- 页面填写的钉钉 Token 和可选的 `SEC` 加签密钥都会加密后按用户保存到 SQLite；服务会自动把 `timestamp` 和 HMAC-SHA256 签名追加到调用地址。设置 `APP_ENCRYPTION_KEY` 时使用该配置，未显式配置时自动生成密钥并保存于本机未跟踪的 `data/.settings-key`。生产环境建议显式保存稳定密钥；如需统一覆盖页面配置，可使用 `DINGTALK_WEBHOOK_TOKEN`、`DINGTALK_WEBHOOK_SECRET` 环境变量。
 - 升级时自动执行幂等数据库迁移；迁移可能调整门店唯一约束和任务字段。升级前停止服务并备份 `data/` 与加密密钥；需要回退时，使用与目标版本匹配的备份，不能仅回退代码就假定数据自动恢复。
 - 不提交 `.env`、数据库、Cookie、机器人 Token、真实商家信息或带凭据的截图。
 - 新用户不会继承旧版全局机器人配置；旧配置仅迁移到原用户。环境变量机器人配置属于管理员显式设置的共用覆盖，设置页会标明来源。

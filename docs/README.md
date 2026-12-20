@@ -7,7 +7,8 @@ references:
   - design/optimization-architecture.md
   - testing/regression.md
   - development/progress.md
-last_updated: 2026-12-19
+  - development/deployment.md
+last_updated: 2026-12-20
 ---
 
 # 项目文档索引
@@ -37,8 +38,9 @@ last_updated: 2026-12-19
 | --- | --- | --- |
 | [当前开发进度](development/progress.md) | 进行中 | 已实现功能、平台数据口径及本轮验证边界 |
 | [贡献指南](development/contributing.md) | 已定型 | 开源贡献、开发与测试、PR 及数据保护 |
+| [本地与 Docker 部署指南](development/deployment.md) | 已定型 | 首次安装、环境配置、HTTPS 代理、运行检查、升级与备份恢复 |
 | [回归验证说明](testing/regression.md) | 已定型 | 自动化检查、异常场景、人工验收与证据范围 |
 
-运行和部署命令见 [仓库说明](../README.md)。本文为项目唯一文档总索引；新增、移动或变更文档状态时同步更新此表。
+快速启动见 [仓库说明](../README.md)，完整环境与维护步骤见 [部署指南](development/deployment.md)。本文为项目唯一文档总索引；新增、移动或变更文档状态时同步更新此表。
 
 仓库级开源材料见 [MIT 许可证](../LICENSE)、[第三方声明](../THIRD_PARTY_NOTICES.md)、[安全策略](../.github/SECURITY.md) 和 [社区行为规范](../.github/CODE_OF_CONDUCT.md)。
