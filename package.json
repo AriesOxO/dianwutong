@@ -17,6 +17,6 @@
   "engines": { "node": ">=22.14.0", "npm": ">=10" },
   "dependencies": {
     "better-sqlite3": "^13.0.3",
-    "playwright": "^1.59.1"
+    "playwright": "^1.66.1"
   }
 }
